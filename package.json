@@ -9,7 +9,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "test:e2e": "node test/e2e.mjs",
-    "test:ui": "node test/ui-local.mjs"
+    "test:ui": "node test/ui-local.mjs",
+    "test:nft": "node test/nft-e2e.mjs"
   },
   "license": "MIT",
   "dependencies": {
@@ -19,6 +20,10 @@
     "buffer": "6.0.3"
   },
   "devDependencies": {
+    "@metaplex-foundation/mpl-token-auth-rules": "^3.0.3",
+    "@metaplex-foundation/mpl-token-metadata": "^4.0.0",
+    "@metaplex-foundation/umi": "^1.6.0",
+    "@metaplex-foundation/umi-bundle-defaults": "^1.6.0",
     "playwright-core": "1.65.2",
     "vite": "5.4.21"
   }

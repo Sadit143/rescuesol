@@ -5,6 +5,7 @@ import { makeConnection } from './core/rpc.js';
 import { PUBLIC_FALLBACK_RPCS } from './config.js';
 import { FEE_ADDRESS, FEE_LAMPORTS, DEFAULT_RPC, EXPLORER_TX, EXPLORER_ACCOUNT, REPO_URL } from './config.js';
 import { scanWallet, isValidAddress, isOnCurve, sol } from './core/scan.js';
+import { loadNftImages } from './core/nftmeta.js';
 import * as B from './core/build.js';
 import * as W from './wallets.js';
 import { t, setLang, getLang } from './i18n.js';
@@ -74,6 +75,8 @@ async function doScan() {
     S.select = new Set(S.scan.items.filter(i => i.canTransfer || i.canClose).map(i => i.address));
     S.plan = null; S.session = null; saveSession();
   });
+  // NFT pictures load in the background; the scan result is already usable
+  if (S.scan) { const sc = S.scan; loadNftImages(sc.items, () => { if (S.scan === sc && !S.busy && S.step === 1) render(); }).catch(() => {}); }
 }
 
 async function connectWallet(id, role) {
@@ -258,6 +261,9 @@ function itemRow(i) {
   const tags = [];
   if (i.isNft) tags.push(`<span class="tag">NFT</span>`);
   if (i.is2022) tags.push(`<span class="tag">Token-2022</span>`);
+  if (i.isPnft) tags.push(`<span class="tag">${t('tag.pnft')}</span>`);
+  if (i.warnings.includes('rule-set')) tags.push(`<span class="tag warn" title="${esc(i.pnft?.ruleSet || '')}">${t('tag.ruleset')}</span>`);
+  if (i.blockers.includes('pnft-locked') || i.blockers.includes('pnft-no-record')) tags.push(`<span class="tag bad">${t('tag.pnftlocked')}</span>`);
   if (i.isNative) tags.push(`<span class="tag">wSOL → SOL</span>`);
   if (i.blockers.includes('frozen')) tags.push(`<span class="tag bad">${t('tag.frozen')}</span>`);
   if (i.blockers.includes('non-transferable')) tags.push(`<span class="tag bad">${t('tag.nontransferable')}</span>`);
@@ -269,6 +275,7 @@ function itemRow(i) {
   const what = i.canTransfer ? (i.canClose && S.closeAccounts ? t('act.moveClose') : t('act.move')) : i.canClose ? (i.isNative ? t('act.unwrap') : t('act.close')) : t('act.none');
   return `<label class="item ${movable ? '' : 'disabled'}">
     <input type="checkbox" data-sel="${esc(i.address)}" ${movable ? '' : 'disabled'} ${S.select.has(i.address) && movable ? 'checked' : ''}>
+    ${i.isNft ? `<div class="thumb">${i.image ? `<img src="${esc(i.image)}" alt="" loading="lazy" referrerpolicy="no-referrer" width="56" height="56">` : '🖼️'}</div>` : ''}
     <div class="grow"><div class="iname">${esc(i.isNft ? i.name : (i.symbol || i.name))} <span class="muted mono">${short(i.mint)}</span></div>
     <div class="tags">${tags.join('')}</div><div class="muted small">${esc(what)}</div></div>
     <div class="amt">${i.isNft ? '1' : esc(i.uiAmount)}</div></label>`;
@@ -283,8 +290,12 @@ function step1() {
     ${sc.wallet.kind !== 'normal' && sc.wallet.lamports > 0 ? `<div class="note warn">${t('solLost', { sol: sol(sc.wallet.lamports) })}</div>` : ''}
     ${sc.wallet.kind === 'normal' ? `<div class="note">${t('normalHint')}</div>` : ''}
     ${sc.partial ? `<div class="note warn">${t('partialScan')}</div>` : ''}
-    <h3>${t('assets')} (${sc.items.length})</h3>
-    ${sc.items.length ? `<div class="items">${sc.items.map(itemRow).join('')}</div>` : `<p class="muted">${t('noTokens')}</p>`}
+    ${(() => {
+      const nfts = sc.items.filter(i => i.isNft), toks = sc.items.filter(i => !i.isNft);
+      if (!sc.items.length) return `<h3>${t('assets')} (0)</h3><p class="muted">${t('noTokens')}</p>`;
+      return `${toks.length ? `<h3>${t('assets')} (${toks.length})</h3><div class="items">${toks.map(itemRow).join('')}</div>` : ''}
+      ${nfts.length ? `<h3>${t('collectibles')} (${nfts.length})</h3><div class="items">${nfts.map(itemRow).join('')}</div><p class="small muted">${t('nftNote')}</p>` : ''}`;
+    })()}
     <label class="toggle"><input type="checkbox" data-act="closeToggle" ${S.closeAccounts ? 'checked' : ''}> ${t('closeOpt', { sol: sol(sc.rentInTokenAccounts) })}</label>
     <button class="btn primary" data-act="to2" ${movable.length && S.select.size ? '' : 'disabled'}>${t('continue')}</button>`;
   }

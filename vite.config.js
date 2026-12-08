@@ -8,7 +8,7 @@ const CSP = [
   "default-src 'none'",
   "script-src 'self'",
   "style-src 'self'",
-  "img-src 'self' data:",
+  "img-src 'self' data: https:",
   "font-src 'self'",
   "connect-src https: wss: http://127.0.0.1:* http://localhost:*",
   "base-uri 'none'",

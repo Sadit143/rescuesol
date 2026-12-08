@@ -2,9 +2,10 @@
 // Headless UI test: mock Phantom (single app, two accounts, account switching) against a local validator.
 import { chromium } from 'playwright-core';
 import { Connection, Keypair, LAMPORTS_PER_SOL, SystemProgram, Transaction, PublicKey, sendAndConfirmTransaction, VersionedTransaction } from '@solana/web3.js';
+import { makeUmi, createNft } from './helpers/mpl.mjs';
 import { createMint, getOrCreateAssociatedTokenAccount, mintTo, TOKEN_PROGRAM_ID } from '@solana/spl-token';
 
-const RPC = 'http://127.0.0.1:8899';
+const RPC = process.env.RPC || 'http://127.0.0.1:8999'; // validator with Token Metadata loaded (see test/nft-e2e.mjs)
 const c = new Connection(RPC, 'confirmed');
 const MEMO = new PublicKey('MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr');
 const safe = Keypair.generate(), victim = Keypair.generate(), issuer = Keypair.generate(), receiver = Keypair.generate();
@@ -12,15 +13,21 @@ for (const k of [safe, victim, issuer]) { const s = await c.requestAirdrop(k.pub
 const usdc = await createMint(c, issuer, issuer.publicKey, null, 6);
 const a = await getOrCreateAssociatedTokenAccount(c, issuer, usdc, victim.publicKey);
 await mintTo(c, issuer, usdc, a.address, issuer, 102_630_000n);
-const nft = await createMint(c, issuer, issuer.publicKey, null, 0);
-const n = await getOrCreateAssociatedTokenAccount(c, issuer, nft, victim.publicKey);
-await mintTo(c, issuer, nft, n.address, issuer, 1n);
+const { umi } = makeUmi(RPC, issuer);
+const nft = await createNft(umi, { owner: victim.publicKey, name: 'Sunrise #1', uri: 'https://nft.test/nft.json', standard: 'nft' });
+const pnft = await createNft(umi, { owner: victim.publicKey, name: 'Guarded #7', uri: 'https://nft.test/pnft.json', standard: 'pnft' });
 await sendAndConfirmTransaction(c, new Transaction().add(SystemProgram.assign({ accountPubkey: victim.publicKey, programId: MEMO })), [victim]);
 console.log('victim', victim.publicKey.toBase58(), 'safe', safe.publicKey.toBase58(), 'receiver', receiver.publicKey.toBase58());
 
 const keys = { [safe.publicKey.toBase58()]: safe, [victim.publicKey.toBase58()]: victim };
 const browser = await chromium.launch({ executablePath: process.env.CHROME || '/usr/bin/google-chrome', args: ['--no-sandbox'] });
 const page = await browser.newPage({ viewport: { width: 390, height: 844 }, userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Phantom' });
+const svg = (c) => `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="${c}"/></svg>`;
+await page.route('https://nft.test/**', r => {
+  const u = r.request().url();
+  if (u.endsWith('.json')) return r.fulfill({ contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: JSON.stringify({ name: 'x', image: u.replace('.json', '.svg') }) });
+  return r.fulfill({ contentType: 'image/svg+xml', body: svg(u.includes('pnft') ? '#e11d48' : '#2563eb') });
+});
 page.on('console', m => { if (m.type() === 'error') console.log('PAGE ERR', m.text()); });
 page.on('pageerror', e => console.log('PAGEERROR', e.message));
 await page.exposeFunction('__nodeSign', (pk, b64s) => b64s.map(b64 => { const tx = VersionedTransaction.deserialize(Buffer.from(b64, 'base64')); tx.sign([keys[pk]]); return Buffer.from(tx.serialize()).toString('base64'); }));
@@ -49,6 +56,10 @@ await page.click('[data-act=scan]');
 await page.waitForSelector('.status', { timeout: 30000 });
 await shot('1-scan');
 console.log('status:', await page.textContent('.status b'));
+await page.waitForSelector('.thumb img', { timeout: 20000 });
+const coll = await page.$$eval('h3', h => h.map(x => x.textContent.trim()));
+console.log('sections:', coll);
+console.log('collectibles:', await page.$$eval('.item', els => els.filter(e => e.querySelector('.thumb')).map(e => e.querySelector('.iname').textContent.replace(/\s+/g, ' ').trim() + ' | tags: ' + [...e.querySelectorAll('.tag')].map(t => t.textContent).join(',') + ' | img=' + !!e.querySelector('.thumb img'))));
 await page.click('[data-act=to2]');
 await page.fill('#recv', victim.publicKey.toBase58());
 console.log('same-addr warn:', await page.textContent('#recvcheck'));
@@ -86,6 +97,9 @@ await shot('6-refunded');
 console.log('signLog', await page.evaluate(() => window.__signLog));
 const parsed = await c.getParsedTokenAccountsByOwner(receiver.publicKey, { programId: TOKEN_PROGRAM_ID });
 console.log('receiver tokens', parsed.value.map(v => v.account.data.parsed.info.mint.slice(0, 6) + ':' + v.account.data.parsed.info.tokenAmount.uiAmountString));
+const got = (m) => parsed.value.some(v => v.account.data.parsed.info.mint === m.toBase58() && v.account.data.parsed.info.tokenAmount.uiAmountString === '1');
+console.log('UI RESULT', { usdc: parsed.value.some(v => v.account.data.parsed.info.tokenAmount.uiAmountString === '102.63'), nft: got(nft), pnft: got(pnft) });
+if (!got(nft) || !got(pnft)) { console.log('UI TEST FAILED'); process.exit(1); }
 // Bangla toggle screenshot
 await page.click('[data-act=lang]'); await shot('7-bangla');
 await browser.close();

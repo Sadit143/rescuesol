@@ -3,7 +3,7 @@
 // The COMPROMISED wallet only signs as the token-account authority.
 import {
   PublicKey, SystemProgram, ComputeBudgetProgram, TransactionMessage, VersionedTransaction,
-  NONCE_ACCOUNT_LENGTH, NonceAccount, Keypair,
+  NONCE_ACCOUNT_LENGTH, NonceAccount, Keypair, TransactionInstruction,
 } from '@solana/web3.js';
 import {
   createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync,
@@ -11,13 +11,35 @@ import {
   createTransferCheckedWithTransferHookInstruction,
 } from '@solana/spl-token';
 import { ed25519 } from '@noble/curves/ed25519';
-import { getMultiple } from './scan.js';
+import { getMultiple, METADATA_PROGRAM_ID, metadataPda, editionPda, tokenRecordPda, TOKEN_RECORD_SIZE } from './scan.js';
 
 export const MAX_TX_BYTES = 1232;
 export const MAX_CU = 1_400_000;
 const DUMMY_BLOCKHASH = '11111111111111111111111111111111';
 
 const pk = (s) => (s instanceof PublicKey ? s : new PublicKey(s));
+
+
+const SYSVAR_IX = new PublicKey('Sysvar1nstructions1111111111111111111111111');
+const ATA_PROGRAM = new PublicKey('ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL');
+const AUTH_RULES_PROGRAM = new PublicKey('auth9SigNpDKz4sJJ1DfCTuZrZNSAgh9sFD3rboVmgg');
+const TOKEN_PROGRAM = new PublicKey('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA');
+
+/**
+ * Token Metadata TransferV1 for a programmable NFT (instruction 49 / TransferArgs::V1, no authorization payload).
+ * authority = the token owner (compromised wallet, signs locally); payer = safe wallet (pays rent for the new token record).
+ */
+export function createPnftTransferInstruction({ token, owner, destToken, destOwner, mint, payer, ruleSet = null, amount = 1n }) {
+  const data = Buffer.alloc(11); data[0] = 49; data[1] = 0; data.writeBigUInt64LE(BigInt(amount), 2); data[10] = 0; // authorization_data: None
+  const m = (pubkey, isWritable = false, isSigner = false) => ({ pubkey: pk(pubkey), isWritable, isSigner });
+  const MPL = METADATA_PROGRAM_ID;
+  return new TransactionInstruction({ programId: MPL, data, keys: [
+    m(token, true), m(owner), m(destToken, true), m(destOwner), m(mint), m(metadataPda(pk(mint)), true), m(editionPda(pk(mint))),
+    m(tokenRecordPda(pk(mint), pk(token)), true), m(tokenRecordPda(pk(mint), pk(destToken)), true),
+    m(owner, false, true), m(payer, true, true), m(SystemProgram.programId), m(SYSVAR_IX), m(TOKEN_PROGRAM), m(ATA_PROGRAM),
+    m(ruleSet ? AUTH_RULES_PROGRAM : MPL), m(ruleSet || MPL),
+  ] });
+}
 
 /**
  * Create the per-token instruction groups.
@@ -36,12 +58,16 @@ export async function buildGroups(connection, { scan, receiver, feePayer, closeA
     const it = chosen[k];
     const programId = pk(it.programId), mint = pk(it.mint), source = pk(it.address), ata = atas[k];
     const ixs = [];
-    let ataRent = 0;
+    let ataRent = 0, recordRent = 0;
     const transfers = it.canTransfer;
     if (transfers) {
       if (!ataInfos[k]) ataRent = await rentFor(it.accountLenForReceiver);
       ixs.push(createAssociatedTokenAccountIdempotentInstruction(payer, ata, recv, mint, programId));
-      if (it.hasHook) {
+      if (it.isPnft) {
+        // programmable NFT: must go through Token Metadata (also creates the receiver's token record, rent paid by the safe wallet)
+        recordRent = await rentFor(TOKEN_RECORD_SIZE);
+        ixs.push(createPnftTransferInstruction({ token: source, owner, destToken: ata, destOwner: recv, mint, payer, ruleSet: it.pnft?.ruleSet || null, amount: BigInt(it.amount) }));
+      } else if (it.hasHook) {
         ixs.push(await createTransferCheckedWithTransferHookInstruction(connection, source, mint, ata, owner, BigInt(it.amount), it.decimals, [], 'confirmed', programId));
       } else {
         ixs.push(createTransferCheckedInstruction(source, mint, ata, owner, BigInt(it.amount), it.decimals, [], programId));
@@ -50,7 +76,7 @@ export async function buildGroups(connection, { scan, receiver, feePayer, closeA
     const closes = closeAccounts && it.canClose;
     if (closes) ixs.push(createCloseAccountInstruction(source, recv, owner, [], programId));
     if (!ixs.length) continue;
-    groups.push({ item: it, ixs, transfers, closes, ataExists: !!ataInfos[k], ataRent, rentBack: closes ? it.lamports : 0, receiverAta: ata.toBase58() });
+    groups.push({ item: it, ixs, transfers, closes, ataExists: !!ataInfos[k], ataRent, recordRent, rentBack: closes ? it.lamports : 0, receiverAta: ata.toBase58() });
   }
   return groups;
 }
@@ -132,7 +158,7 @@ export async function planTransactions(connection, { groups, feePayer, authority
   const signatures = 2;
   const baseFees = out.length * 5000 * signatures;
   const priority = out.reduce((s, b) => s + Math.ceil((b.cuLimit * cuPrice) / 1e6), 0);
-  const ataRent = groups.reduce((s, g) => s + (g.transfers && !g.ataExists ? g.ataRent : 0), 0);
+  const ataRent = groups.reduce((s, g) => s + (g.transfers && !g.ataExists ? g.ataRent : 0) + (g.recordRent || 0), 0);
   const rentBack = groups.reduce((s, g) => s + g.rentBack, 0);
   const serviceFee = fee ? fee.lamports : 0;
   return { batches: out, totals: { baseFees, priority, ataRent, rentBack, serviceFee, txCount: out.length } };

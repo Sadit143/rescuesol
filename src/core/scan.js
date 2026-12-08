@@ -40,6 +40,11 @@ function readBorshString(buf, off) {
   return [s, off + 4 + len];
 }
 
+// Token Metadata TokenStandard enum
+export const TS = { NonFungible: 0, FungibleAsset: 1, Fungible: 2, NonFungibleEdition: 3, ProgrammableNonFungible: 4, ProgrammableNonFungibleEdition: 5 };
+export const TOKEN_RECORD_SIZE = 80;
+
+/** Parse the Metaplex Metadata account (defensively: older/truncated accounts just yield fewer fields). */
 function parseMetaplex(data) {
   try {
     let off = 1 + 32 + 32;
@@ -47,12 +52,33 @@ function parseMetaplex(data) {
     [name, off] = readBorshString(data, off);
     [symbol, off] = readBorshString(data, off);
     [uri, off] = readBorshString(data, off);
-    return { name, symbol, uri };
+    const out = { name, symbol, uri, tokenStandard: null, collection: null, ruleSet: null };
+    try {
+      off += 2; // seller_fee_basis_points
+      if (data[off++] === 1) { const n = data.readUInt32LE(off); off += 4 + n * (32 + 1 + 1); } // creators
+      off += 2; // primary_sale_happened, is_mutable
+      if (data[off++] === 1) off += 1; // edition_nonce
+      if (data[off++] === 1) out.tokenStandard = data[off++]; // token_standard
+      if (data[off++] === 1) { off += 1; out.collection = new PublicKey(data.slice(off, off + 32)).toBase58(); off += 32; } // collection
+      if (data[off++] === 1) off += 1 + 8 + 8; // uses
+      if (data[off++] === 1) { data[off++]; off += 8; } // collection_details (V1 u64 / V2 padding[8])
+      if (data[off++] === 1) { // programmable_config
+        const v = data[off++];
+        if (v === 0 && data[off++] === 1) out.ruleSet = new PublicKey(data.slice(off, off + 32)).toBase58();
+      }
+    } catch { /* keep what we have */ }
+    return out;
   } catch { return null; }
 }
 
 export function metadataPda(mint) {
   return PublicKey.findProgramAddressSync([Buffer.from('metadata'), METADATA_PROGRAM_ID.toBuffer(), mint.toBuffer()], METADATA_PROGRAM_ID)[0];
+}
+export function editionPda(mint) {
+  return PublicKey.findProgramAddressSync([Buffer.from('metadata'), METADATA_PROGRAM_ID.toBuffer(), mint.toBuffer(), Buffer.from('edition')], METADATA_PROGRAM_ID)[0];
+}
+export function tokenRecordPda(mint, token) {
+  return PublicKey.findProgramAddressSync([Buffer.from('metadata'), METADATA_PROGRAM_ID.toBuffer(), mint.toBuffer(), Buffer.from('token_record'), token.toBuffer()], METADATA_PROGRAM_ID)[0];
 }
 
 /** Classify the wallet's own system account. */
@@ -118,6 +144,13 @@ export async function scanWallet(connection, address, { onProgress = () => {}, m
   const metas = new Map();
   mintKeys.forEach((k, i) => { if (metaInfos[i]) { const m = parseMetaplex(metaInfos[i].data); if (m) metas.set(k.toBase58(), m); } });
 
+  // Programmable NFTs: read each token record (state: 0 unlocked, 1 locked, 2 listed)
+  const pnftAccs = tokenAccounts.filter(({ acc }) => { const m = metas.get(acc.mint.toBase58()); return m && (m.tokenStandard === TS.ProgrammableNonFungible || m.tokenStandard === TS.ProgrammableNonFungibleEdition); });
+  const recKeys = pnftAccs.map(({ acc }) => tokenRecordPda(acc.mint, acc.address));
+  const recInfos = recKeys.length ? await getMultiple(connection, recKeys) : [];
+  const records = new Map();
+  pnftAccs.forEach(({ acc }, i) => { const info = recInfos[i]; records.set(acc.address.toBase58(), info ? { pda: recKeys[i], state: info.data[2] } : { pda: recKeys[i], state: null }); });
+
   const epochInfo = await connection.getEpochInfo('confirmed').catch(() => ({ epoch: 0 }));
 
   const items = tokenAccounts.map(({ programId, acc, lamports }) => {
@@ -130,7 +163,10 @@ export async function scanWallet(connection, address, { onProgress = () => {}, m
     let meta = metas.get(mintStr) || null;
     if (!meta && is2022 && mint) { try { const tm = unpackTokenMetadataSafe(mint); if (tm) meta = tm; } catch {} }
     const known = KNOWN[mintStr];
-    const isNft = !!mint && decimals === 0 && mint.supply === 1n;
+    const ts = meta?.tokenStandard ?? null;
+    const isPnft = ts === TS.ProgrammableNonFungible || ts === TS.ProgrammableNonFungibleEdition;
+    const isNft = isPnft || (!!mint && decimals === 0 && mint.supply === 1n) || ts === TS.NonFungible || ts === TS.NonFungibleEdition;
+    const rec = isPnft ? records.get(acc.address.toBase58()) : null;
     const symbol = known?.symbol || meta?.symbol || '';
     const name = known?.name || meta?.name || (isNft ? 'NFT' : 'Unknown token');
 
@@ -149,7 +185,10 @@ export async function scanWallet(connection, address, { onProgress = () => {}, m
     const warnings = [];
     const blockers = [];
     if (!mint) blockers.push('mint-missing');
-    if (acc.isFrozen) blockers.push('frozen');
+    // pNFT token accounts are always frozen by the Metadata program: moved with the Metadata Transfer instruction instead
+    if (acc.isFrozen && !isPnft) blockers.push('frozen');
+    if (isPnft && rec && rec.state !== 0) blockers.push(rec.state == null ? 'pnft-no-record' : 'pnft-locked');
+    if (isPnft && meta?.ruleSet) warnings.push('rule-set');
     if (nonTransferable && acc.amount > 0n) blockers.push('non-transferable');
     if (acc.delegate && acc.delegatedAmount > 0n) warnings.push('delegate');
     if (permanentDelegate) warnings.push('permanent-delegate');
@@ -164,13 +203,15 @@ export async function scanWallet(connection, address, { onProgress = () => {}, m
     if (feeBps > 0 && acc.amount > 0n) { estFee = (acc.amount * BigInt(feeBps) + 9999n) / 10000n; if (estFee > maxFee) estFee = maxFee; }
 
     const canTransfer = blockers.length === 0 && acc.amount > 0n && !isNative;
+    const canTransferEarly = canTransfer;
     // closing needs zero balance after transfer, no withheld fees, close authority = owner, not frozen
-    const canClose = !acc.isFrozen && closeAuthOk && withheld === 0n && (isNative || acc.amount === 0n || canTransfer);
+    const canClose = (!acc.isFrozen || (isPnft && canTransferEarly)) && closeAuthOk && withheld === 0n && (isNative || acc.amount === 0n || canTransfer);
 
     return {
       address: acc.address.toBase58(), mint: mintStr, programId: programId.toBase58(), is2022,
       amount: acc.amount, decimals, uiAmount: formatUnits(acc.amount, decimals),
-      symbol, name, isNft, isNative, frozen: acc.isFrozen,
+      symbol, name, isNft, isPnft, isNative, frozen: acc.isFrozen, uri: meta?.uri || '', collection: meta?.collection || null, image: null,
+      pnft: isPnft ? { ruleSet: meta?.ruleSet || null, tokenRecord: rec?.pda.toBase58() || null, tokenRecordState: rec?.state ?? null } : null,
       delegate: acc.delegate?.toBase58() || null, delegatedAmount: acc.delegatedAmount,
       closeAuthority: acc.closeAuthority?.toBase58() || null,
       lamports, withheld, feeBps, estFee, hasHook, nonTransferable, permanentDelegate,
