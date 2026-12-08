@@ -66,3 +66,17 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:10px 16px 40p
 
 .addmint{margin:14px 0;padding:10px 12px;border:1px solid #d6e0ea;border-radius:10px;background:#fbfdff}.addmint summary{cursor:pointer;font-weight:600}
 .item.stake select{margin-top:6px;max-width:100%;padding:8px;border:1px solid #cbd5df;border-radius:8px;font:14px inherit;background:#fbfdff}
+
+.tabs{display:flex;gap:6px;margin:16px 0 10px;border-bottom:1px solid #d6e0ea}
+.tab{background:none;border:0;border-bottom:3px solid transparent;padding:10px 14px;font:600 15px inherit;color:#5b6b7b;cursor:pointer}
+.tab.on{color:#0b1f33;border-bottom-color:#1d6fe0}
+.tiles{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin:12px 0}
+@media(min-width:560px){.tiles{grid-template-columns:repeat(3,1fr)}}
+.tile{border:1px solid #d6e0ea;border-radius:12px;padding:12px;background:#fbfdff}
+.tile .tn{font-size:22px;font-weight:700}.tile .tl{font-size:13px;color:#5b6b7b}.tile .ts{font-size:12px;color:#5b6b7b;margin-top:2px}
+.tile.bad{border-color:#f0b4b4;background:#fff5f5}.tile.bad .tn{color:#b42323}.tile.ok .tn{color:#157347}
+ol.actions{list-style:none;padding:0;margin:8px 0}
+.act{display:flex;gap:10px;padding:10px 12px;border:1px solid #e1e8ef;border-radius:10px;margin:8px 0;background:#fff;line-height:1.4}
+.act.urgent{border-color:#f0b4b4;background:#fff5f5}.act.todo{border-color:#f1dfa1;background:#fffaf0}
+.act .ai{flex:none}
+details.blocked{margin:10px 0}details.blocked ul{padding-left:18px}

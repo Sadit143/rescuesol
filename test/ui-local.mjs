@@ -67,6 +67,15 @@ await page.click('[data-act=scan]');
 await page.waitForSelector('.status', { timeout: 30000 }).catch(async e => { console.log('MAIN:', (await page.innerText('main')).slice(0, 600)); throw e; });
 await shot('1-scan');
 console.log('status:', await page.textContent('.status b'));
+// Overview tab is the default: tiles + recommended steps
+const tiles = await page.$$eval('.tile', els => els.map(e => e.textContent.replace(/\s+/g, ' ').trim()));
+const acts = await page.$$eval('.act', els => els.map(e => e.className.replace('act ', '') + ': ' + e.textContent.replace(/\s+/g, ' ').trim().slice(0, 90)));
+console.log('OVERVIEW tiles', tiles); console.log('OVERVIEW actions', acts);
+await shot('1a-overview');
+const ovOk = tiles.length === 6 && /^1\D/.test(tiles[0]) && /^2\D/.test(tiles[1]) && /^2\D/.test(tiles[2]) && /^1\D/.test(tiles[3]) && acts[0].startsWith('urgent: ') && acts.some(a => /stuck/i.test(a)) && acts.some(a => /service fee of \$1\.00/.test(a));
+console.log('OVERVIEW OK', ovOk);
+if (!ovOk) { console.log('UI TEST FAILED (overview)'); process.exit(1); }
+await page.click('[data-tab=details]');
 await page.waitForSelector('.thumb img', { timeout: 20000 });
 const coll = await page.$$eval('h3', h => h.map(x => x.textContent.trim()));
 console.log('sections:', coll);

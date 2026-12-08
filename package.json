@@ -12,7 +12,8 @@
     "test:ui": "node test/ui-local.mjs",
     "test:nft": "node test/nft-e2e.mjs",
     "test:stake": "node test/stake-e2e.mjs",
-    "test:domains": "node test/domains-e2e.mjs"
+    "test:domains": "node test/domains-e2e.mjs",
+    "test:overview": "node test/overview-test.mjs"
   },
   "license": "MIT",
   "dependencies": {

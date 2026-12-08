@@ -1,0 +1,54 @@
+// Pure summary of a scan: what was found, what is stuck and why, and what to do next (no DOM, no network).
+const movableItem = (i) => i.canTransfer || i.canClose;
+
+export function buildOverview(scan) {
+  const w = scan.wallet, items = scan.items || [], stakes = scan.stakes || [], domains = scan.domains || [];
+  const toks = items.filter(i => !i.isNft), nfts = items.filter(i => i.isNft);
+  const counts = {
+    tokens: toks.length, tokensMovable: toks.filter(movableItem).length,
+    nfts: nfts.length, pnfts: nfts.filter(i => i.isPnft).length, nftsMovable: nfts.filter(movableItem).length,
+    stakes: stakes.length, stakesActionable: stakes.filter(s => s.defaultMode).length,
+    domains: domains.length, domainsMovable: domains.filter(d => d.canTransfer).length,
+  };
+  counts.movable = counts.tokensMovable + counts.nftsMovable + counts.stakesActionable + counts.domainsMovable;
+  counts.found = counts.tokens + counts.nfts + counts.stakes + counts.domains;
+  const stakeLamports = stakes.reduce((s, x) => s + Number(x.lamports), 0);
+  const stakeWithdrawable = stakes.filter(x => x.can.withdraw).reduce((s, x) => s + Number(x.lamports), 0);
+  const stuckLamports = w.kind !== 'normal' && w.kind !== 'empty' ? w.lamports : 0;
+
+  // things that cannot be moved, with the reason
+  const blocked = [];
+  for (const i of items) if (!movableItem(i)) blocked.push({ type: i.isNft ? 'nft' : 'token', address: i.address, name: i.isNft ? i.name : (i.symbol || i.name), reasons: i.blockers || [] });
+  for (const s of stakes) if (!s.defaultMode) blocked.push({ type: 'stake', address: s.address, name: 'Stake', reasons: [s.locked ? 'locked' : s.state === 'deactivating' ? 'cooling' : 'no-authority'] });
+  for (const d of domains) if (!d.canTransfer) blocked.push({ type: 'domain', address: d.address, name: d.name || 'Domain', reasons: [d.blocker || 'class'] });
+
+  const warnings = {
+    permanentDelegate: items.filter(i => (i.warnings || []).includes('permanent-delegate')).length,
+    transferFee: items.filter(i => (i.warnings || []).includes('transfer-fee')).length,
+    ruleSet: items.filter(i => (i.warnings || []).includes('rule-set')).length,
+    delegate: items.filter(i => (i.warnings || []).includes('delegate')).length,
+  };
+
+  const a = []; // actions, in order. level: urgent | todo | info
+  const act = (id, level, params = {}) => a.push({ id, level, params });
+  if (counts.movable > 0) act('moveNow', w.kind === 'normal' ? 'todo' : 'urgent', { n: counts.movable });
+  const stActive = stakes.filter(s => s.defaultMode && (s.state === 'active' || s.state === 'activating'));
+  if (stActive.length) act('stakeActive', 'todo', { n: stActive.length });
+  if (stakes.some(s => s.state === 'deactivating')) act('stakeCooling', 'info', { n: stakes.filter(s => s.state === 'deactivating').length });
+  if (stakeWithdrawable > 0) act('stakeWithdraw', 'todo', { lamports: stakeWithdrawable });
+  if (scan.rentInTokenAccounts > 0) act('rentBack', 'info', { lamports: scan.rentInTokenAccounts });
+  if (blocked.length) act('blocked', 'todo', { n: blocked.length });
+  if (warnings.permanentDelegate) act('permDelegate', 'todo', { n: warnings.permanentDelegate });
+  if (warnings.transferFee) act('transferFee', 'info', { n: warnings.transferFee });
+  if (stuckLamports > 0) act('stuckSol', 'urgent', { lamports: stuckLamports, kind: w.kind });
+  else if (w.kind === 'normal' && w.lamports > 0) act('normalSol', 'info', { lamports: w.lamports });
+  if (scan.partial) act('scanPartial', 'todo');
+  if (scan.stakePartial) act('stakePartial', 'info');
+  if (scan.domainsPartial) act('domainsPartial', 'info');
+  if (counts.found === 0) act('nothingFound', 'info');
+  if (counts.movable > 0) act('fee', 'info');
+  act('afterwards', 'info');
+  act('notCovered', 'info');
+
+  return { wallet: w, counts, stakeLamports, stakeWithdrawable, stuckLamports, rentBack: scan.rentInTokenAccounts || 0, blocked, warnings, actions: a };
+}

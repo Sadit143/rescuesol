@@ -6,6 +6,7 @@ import { PUBLIC_FALLBACK_RPCS } from './config.js';
 import { FEE_ADDRESS, FEE_USD, FEE_FALLBACK_LAMPORTS, DEFAULT_RPC, EXPLORER_TX, EXPLORER_ACCOUNT, REPO_URL } from './config.js';
 import { scanWallet, isValidAddress, isOnCurve, sol } from './core/scan.js';
 import { getSolUsd, usdToLamports } from './core/price.js';
+import { buildOverview } from './core/overview.js';
 import { loadNftImages } from './core/nftmeta.js';
 import * as B from './core/build.js';
 import * as W from './wallets.js';
@@ -119,7 +120,7 @@ async function doScan() {
     if (S.scan.partial && S.rpc !== DEFAULT_RPC) {
       try { const alt = await scanWallet(connFor(DEFAULT_RPC), addr, scanOpts); if (!alt.partial || alt.items.length > S.scan.items.length) { S.scan = alt; S.notice = t('rpcFellBack'); } } catch {}
     }
-    S.stakeModes = {};
+    S.stakeModes = {}; S.tab = 'overview';
     S.select = new Set([...S.scan.items.filter(i => i.canTransfer || i.canClose).map(i => i.address), ...(S.scan.stakes || []).filter(x => x.defaultMode).map(x => x.address), ...(S.scan.domains || []).filter(d => d.canTransfer).map(d => d.address)]);
     S.plan = null; S.session = null; saveSession();
   });
@@ -358,12 +359,34 @@ function stakeRow(x) {
     <div class="amt">${sol(x.lamports)} SOL</div></div>`;
 }
 
+const reasonLabel = (r) => t('ov.r.' + r);
+function overviewHtml(sc) {
+  const o = buildOverview(sc), c = o.counts;
+  const tile = (n, label, sub = '', cls = '') => `<div class="tile ${cls}"><div class="tn">${n}</div><div class="tl">${label}</div>${sub ? `<div class="ts">${sub}</div>` : ''}</div>`;
+  const tiles = [
+    tile(c.tokens, t('assets'), c.tokens ? t('ov.movable', { n: c.tokensMovable }) : ''),
+    tile(c.nfts, t('collectibles'), c.nfts ? t('ov.movable', { n: c.nftsMovable }) + (c.pnfts ? ` · ${c.pnfts} pNFT` : '') : ''),
+    tile(c.stakes, t('stakes'), c.stakes ? `${sol(o.stakeLamports)} SOL` : ''),
+    tile(c.domains, t('domains'), c.domains ? t('ov.movable', { n: c.domainsMovable }) : ''),
+    tile(`${sol(o.stuckLamports)}`, t('ov.stuck'), o.stuckLamports ? t('notRecoverable') : '—', o.stuckLamports ? 'bad' : ''),
+    tile(`${sol(o.rentBack)}`, t('ov.rent'), 'SOL', o.rentBack ? 'ok' : ''),
+  ].join('');
+  const icon = { urgent: '🔴', todo: '🟡', info: '🔹' };
+  const fmt = (a) => t('ov.a.' + a.id, { ...a.params, sol: a.params.lamports != null ? sol(a.params.lamports) : '', kindName: a.params.kind ? t('ov.k.' + a.params.kind) : '', fee: FEE ? `$${FEE_USD.toFixed(2)}` : '' });
+  const blocked = o.blocked.length ? `<details class="blocked"><summary>${t('ov.blockedTitle', { n: o.blocked.length })}</summary><ul>${o.blocked.map(b => `<li><b>${esc(b.name)}</b> <span class="muted mono">${short(b.address)}</span> — ${b.reasons.map(reasonLabel).join(', ') || t('ov.r.unknown')}</li>`).join('')}</ul></details>` : '';
+  return `${walletBadge(o.wallet)}
+  <div class="tiles">${tiles}</div>
+  <h3>${t('ov.nextTitle')}</h3>
+  <ol class="actions">${o.actions.map(a => `<li class="act ${a.level}"><span class="ai">${icon[a.level]}</span><span>${fmt(a)}</span></li>`).join('')}</ol>
+  ${blocked}`;
+}
+
 function step1() {
   const sc = S.scan;
   let res = '';
   if (sc) {
     const movable = [...sc.items.filter(i => i.canTransfer || i.canClose), ...(sc.stakes || []).filter(x => x.defaultMode), ...(sc.domains || []).filter(d => d.canTransfer)];
-    res = `${walletBadge(sc.wallet)}
+    const details = `${walletBadge(sc.wallet)}
     ${sc.wallet.kind !== 'normal' && sc.wallet.lamports > 0 ? `<div class="note warn">${t('solLost', { sol: sol(sc.wallet.lamports) })}</div>` : ''}
     ${sc.wallet.kind === 'normal' ? `<div class="note">${t('normalHint')}</div>` : ''}
     ${sc.partial ? `<div class="note warn">${t('partialScan')}${sc.partialWhy ? `<div class="small muted mono">${esc(sc.partialWhy)}</div>` : ''}</div>` : ''}
@@ -383,7 +406,10 @@ function step1() {
       <p class="small muted">${t('addDomainBody')}</p>
       <input id="domainName" placeholder="${t('addDomainPh')}" spellcheck="false" autocomplete="off" autocapitalize="off">
       <button class="btn" data-act="addDomain">${t('addDomainBtn')}</button></details>
-    <label class="toggle"><input type="checkbox" data-act="closeToggle" ${S.closeAccounts ? 'checked' : ''}> ${t('closeOpt', { sol: sol(sc.rentInTokenAccounts) })}</label>
+    <label class="toggle"><input type="checkbox" data-act="closeToggle" ${S.closeAccounts ? 'checked' : ''}> ${t('closeOpt', { sol: sol(sc.rentInTokenAccounts) })}</label>`;
+    const tab = S.tab || 'overview';
+    res = `<div class="tabs" role="tablist">${['overview', 'details'].map(k => `<button class="tab ${tab === k ? 'on' : ''}" role="tab" aria-selected="${tab === k}" data-act="tab" data-tab="${k}">${t('tab.' + k)}</button>`).join('')}</div>
+    ${tab === 'overview' ? overviewHtml(sc) : details}
     <button class="btn primary" data-act="to2" ${movable.length && S.select.size ? '' : 'disabled'}>${t('continue')}</button>`;
   }
   return `<section class="card"><h2>${t('s1.title')}</h2><p class="muted">${t('s1.body')}</p>
@@ -545,6 +571,7 @@ document.addEventListener('click', (e) => {
     S.extraDomains = [...new Set([...(S.extraDomains || []), n.replace(/\.sol$/, '')])]; S.domainsFor = S.compromised;
     $('#addr').value = S.compromised; doScan();
   }
+  if (a === 'tab') { S.tab = el.dataset.tab; render(); }
   if (a === 'reload') { location.replace(`${location.pathname}?v=${Date.now()}`); }
   if (a === 'to2') { S.step = 2; saveSession(); render(); }
   if (a === 'to3') {
