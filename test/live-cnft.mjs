@@ -1,0 +1,16 @@
+import { chromium, devices } from 'playwright-core';
+const browser = await chromium.launch({ executablePath: '/usr/bin/google-chrome', args: ['--no-sandbox'] });
+const ctx = await browser.newContext({ ...devices['Pixel 7'], locale: 'en-US' }); const page = await ctx.newPage();
+page.on('pageerror', e => console.log('PAGEERROR', e.message));
+await page.goto(process.env.URL || 'https://sadit143.github.io/rescuesol/', { waitUntil: 'networkidle' });
+console.log('build', (await page.innerText('footer')).match(/build (\S+)/)?.[1]);
+await page.fill('#addr', '86xCnPeV69n6t3DnyGvkKobf9FdN2H9oiVDdaMpo2MMY');
+await page.click('[data-act=scan]');
+await page.waitForSelector('.tiles', { timeout: 300000 });
+console.log('tiles', await page.$$eval('.tile', els => els.map(e => e.textContent.replace(/\s+/g, ' ').trim())));
+console.log('actions', await page.$$eval('.act', els => els.map(e => e.textContent.replace(/\s+/g, ' ').trim().slice(0, 140))));
+await page.click('[data-tab=details]');
+console.log('cnft rows', await page.$$eval('.item', els => els.filter(e => e.querySelector('.tag')?.textContent.startsWith('cNFT')).length), 'v2 tags', await page.$$eval('.tag', els => els.filter(e => e.textContent === 'cNFT v2').length));
+console.log('unavailable note:', /indexer did not answer/.test(await page.innerText('main')));
+console.log('selected cnft checkboxes', await page.$$eval('.item input:checked', els => els.length));
+await browser.close();

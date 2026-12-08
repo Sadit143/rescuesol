@@ -16,7 +16,7 @@ const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32LE(Number(n)); retu
 const treeConfigPda = (tree) => PublicKey.findProgramAddressSync([tree.toBuffer()], BUBBLEGUM_ID)[0];
 
 // ---------------------------------------------------------------- DAS client
-const TIMEOUT_MS = 15_000;
+const TIMEOUT_MS = 45_000; // the free indexer is slow on wallets with many (spam) assets: ~12 s per 50
 async function rpc(url, method, params) {
   const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), TIMEOUT_MS);
   try {
@@ -46,7 +46,7 @@ export function makeDas(urls) {
   };
 }
 
-const PAGE = 500, MAX_PAGES = 6;
+const PAGE = 100, MAX_PAGES = 10;
 const imageOf = (a) => a?.content?.links?.image || a?.content?.files?.find(f => /image/.test(f.mime || ''))?.uri || a?.content?.files?.[0]?.uri || '';
 
 export function parseCnft(a, owner) {
@@ -66,17 +66,21 @@ export function parseCnft(a, owner) {
 
 /** -> { cnfts, unavailable, truncated, why } */
 export async function scanCnfts(das, owner) {
-  const out = []; let truncated = false;
-  try {
-    for (let page = 1; page <= MAX_PAGES; page++) {
-      const res = await das.call('getAssetsByOwner', [owner, null, PAGE, page, null, null], { ownerAddress: owner, page, limit: PAGE });
-      const items = res?.items || [];
-      for (const a of items) { const c = parseCnft(a, owner); if (c) out.push(c); }
-      if (items.length < PAGE) break;
-      if (page === MAX_PAGES) truncated = true;
+  const out = []; let truncated = false, why = '';
+  for (let page = 1; page <= MAX_PAGES; page++) {
+    let res;
+    try { res = await das.call('getAssetsByOwner', [owner, null, PAGE, page, null, null], { ownerAddress: owner, page, limit: PAGE }); }
+    catch (e) {
+      why = String(e?.message || e).slice(0, 120);
+      if (page === 1) return { cnfts: [], unavailable: true, truncated: false, why };
+      truncated = true; break; // keep what was found so far and say the list is incomplete
     }
-  } catch (e) { return { cnfts: [], unavailable: true, truncated: false, why: String(e?.message || e).slice(0, 120) }; }
-  return { cnfts: out, unavailable: false, truncated, why: '' };
+    const items = res?.items || [];
+    for (const a of items) { const c = parseCnft(a, owner); if (c) out.push(c); }
+    if (items.length < PAGE) break;
+    if (page === MAX_PAGES) truncated = true;
+  }
+  return { cnfts: out, unavailable: false, truncated, why };
 }
 
 // ---------------------------------------------------------------- tree canopy
