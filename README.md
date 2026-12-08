@@ -64,7 +64,8 @@ Everything is in [`src/config.js`](src/config.js):
 | Constant | Meaning |
 |---|---|
 | `FEE_ADDRESS` | Wallet that receives the service fee. **Empty string = service fee disabled** (no fee instruction, UI shows "None"). |
-| `FEE_LAMPORTS` | Fee per recovery in lamports (default `5_000_000` = 0.005 SOL). |
+| `FEE_USD` | Fee per recovery session in US dollars (default `1`), paid in SOL; converted with a live SOL/USD price (median of Jupiter, Coinbase, CoinGecko, Kraken, Binance) when the plan is built. |
+| `FEE_FALLBACK_LAMPORTS` | Fixed fee used (and disclosed in the UI) only when no price feed answers (default `17_000_000` = 0.017 SOL). |
 | `DEFAULT_RPC` | Default RPC (`https://api.mainnet-beta.solana.com`). Users can paste their own RPC (e.g. Helius) under ⚙︎ RPC. |
 | `PUBLIC_FALLBACK_RPCS` | Keyless endpoints tried in order, per RPC method, while no custom RPC is set. |
 

@@ -3,8 +3,9 @@ import './style.css';
 import { PublicKey } from '@solana/web3.js';
 import { makeConnection } from './core/rpc.js';
 import { PUBLIC_FALLBACK_RPCS } from './config.js';
-import { FEE_ADDRESS, FEE_LAMPORTS, DEFAULT_RPC, EXPLORER_TX, EXPLORER_ACCOUNT, REPO_URL } from './config.js';
+import { FEE_ADDRESS, FEE_USD, FEE_FALLBACK_LAMPORTS, DEFAULT_RPC, EXPLORER_TX, EXPLORER_ACCOUNT, REPO_URL } from './config.js';
 import { scanWallet, isValidAddress, isOnCurve, sol } from './core/scan.js';
+import { getSolUsd, usdToLamports } from './core/price.js';
 import { loadNftImages } from './core/nftmeta.js';
 import * as B from './core/build.js';
 import * as W from './wallets.js';
@@ -23,15 +24,26 @@ function initialRpc() {
     return v;
   } catch { return DEFAULT_RPC; }
 }
-const FEE = (() => { try { return FEE_ADDRESS && FEE_LAMPORTS > 0 ? { to: new PublicKey(FEE_ADDRESS).toBase58(), lamports: FEE_LAMPORTS } : null; } catch { return null; } })();
+// Service fee: FEE_USD dollars, paid in SOL. FEE is the CURRENT quote (refreshed when a plan is built); the
+// quote used by a plan / session is kept in S.feeEff / S.session.fee so it never changes under the user.
+let FEE_TO = null; try { FEE_TO = FEE_ADDRESS ? new PublicKey(FEE_ADDRESS).toBase58() : null; } catch {}
+const quoteFallback = () => ({ to: FEE_TO, lamports: FEE_FALLBACK_LAMPORTS, usd: FEE_USD, price: null, fallback: true });
+let FEE = FEE_TO && FEE_USD > 0 ? quoteFallback() : null;
+async function refreshFee() {
+  if (!FEE) return;
+  const p = await getSolUsd().catch(() => null);
+  FEE = p ? { to: FEE_TO, lamports: usdToLamports(FEE_USD, p.price), usd: FEE_USD, price: p.price, sources: p.sources, fallback: false } : { ...quoteFallback(), stale: true };
+}
+const feeText = (f) => `$${f.usd.toFixed(2)} (≈ ${sol(f.lamports)} SOL)`;
+const feeNote = (f) => f?.fallback ? `<div class="small muted">${t('feeFallback', { sol: sol(f.lamports) })}</div>` : (f?.price ? `<div class="small muted">${t('feePrice', { p: f.price.toFixed(2) })}</div>` : '');
 // The service fee is only charged when something is actually moved / handed over (not for a deactivate-only run).
-const feeNow = () => !FEE ? null : S.plan ? (S.plan.totals.serviceFee > 0 ? FEE : null) : (S.session?.meta?.some(m => m.fee) ? FEE : null);
+const feeNow = () => S.session?.fee || (S.plan ? S.feeEff : null) || null;
 const SKEY = 'rescuesol.session.v1';
 const S = {
   step: 1, rpc: initialRpc(), conn: null,
   compromised: '', scan: null, select: new Set(), closeAccounts: true, receiver: '',
   feePayer: null, feeWallet: null, useNonce: true, plan: null, groups: null, cuPrice: 0,
-  stakeModes: {}, keys: {}, busy: '', error: '', notice: '', feeAck: !FEE,
+  stakeModes: {}, keys: {}, busy: '', error: '', notice: '', feeAck: false,
   session: null, // { txs:[b64], meta:[], nonces:[], useNonce, lastValid, results:[], setupSig, cleanupSig, sent:[] }
 };
 const connFor = (url) => makeConnection(url === DEFAULT_RPC ? PUBLIC_FALLBACK_RPCS : [url]);
@@ -129,7 +141,9 @@ async function buildPlan() {
     const select = new Set([...S.select]);
     S.groups = await B.buildGroups(S.conn, { scan: S.scan, receiver: S.receiver, feePayer: S.feePayer, closeAccounts: S.closeAccounts, select, stakeModes: S.stakeModes });
     if (!S.groups.length) throw new Error(t('err.nothing'));
+    await refreshFee();
     S.feeEff = B.effectiveFee(S.groups, FEE);
+    S.feeAck = false; // the amount may have changed: ask again
     S.cuPrice = await B.suggestPriorityFee(S.conn, S.groups.map(g => g.item.address));
     S.plan = await B.planTransactions(S.conn, { groups: S.groups, feePayer: S.feePayer, authority: S.compromised, fee: S.feeEff, useNonce: S.useNonce, cuPrice: S.cuPrice });
     S.nonceRent = S.useNonce ? await B.nonceRent(S.conn) : 0;
@@ -171,7 +185,7 @@ async function prepareFinal() {
     sims.push({ ok: r.ok, units: r.units, err: r.err });
     if (!r.ok) throw Object.assign(new Error(t('err.simFail') + ' ' + JSON.stringify(r.err)), { logs: r.logs });
   }
-  S.session = { txs: txs.map(B.serializeTx), meta: txMeta(), sims, nonces, useNonce: S.useNonce, lastValid, setupSig, results: [], createdAt: Date.now(), feePayer, authority: S.compromised, receiver: S.receiver };
+  S.session = { txs: txs.map(B.serializeTx), meta: txMeta(), fee: S.feeEff, sims, nonces, useNonce: S.useNonce, lastValid, setupSig, results: [], createdAt: Date.now(), feePayer, authority: S.compromised, receiver: S.receiver };
   saveSession();
 }
 
@@ -396,7 +410,7 @@ function costs() {
    <tr><td>${t('c.network')} (${T.txCount} tx)</td><td>${sol(T.baseFees + T.priority)} SOL</td></tr>
    <tr><td>${t('c.ata')}</td><td>${sol(T.ataRent)} SOL</td></tr>
    ${S.useNonce ? `<tr><td>${t('c.nonce')}</td><td>${sol(nonceDep)} SOL</td></tr>` : ''}
-   <tr class="${feeNow() ? 'fee' : ''}"><td>${t('c.service')}</td><td>${feeNow() ? `${sol(FEE.lamports)} SOL` : t('c.noService')}</td></tr>
+   <tr class="${feeNow() ? 'fee' : ''}"><td>${t('c.service')}</td><td>${feeNow() ? `${feeText(feeNow())}${feeNote(feeNow())}` : t('c.noService')}</td></tr>
    <tr class="total"><td>${t('c.total')}</td><td>${sol(need)} SOL</td></tr>
    <tr><td>${t('c.balance')}</td><td class="${enough ? 'okc' : 'badc'}">${sol(S.feeBalance ?? 0)} SOL</td></tr>
    <tr><td>${t('c.back')}</td><td class="okc">+${sol(T.rentBack)} SOL</td></tr>
@@ -437,10 +451,10 @@ function step4() {
   ${meta.map((m, i) => `<div class="tx"><div class="txh"><b>${t('tx')} ${m.n}/${meta.length}</b>
      <span class="tag ${sims[i]?.ok ? 'ok' : 'bad'}">${sims[i]?.ok ? t('simOk', { cu: (sims[i].units || 0).toLocaleString() }) : t('simFail')}</span></div>
      <ul>${m.items.map(it => `<li>${esc(it.label)} — ${it.stake ? t('sm.' + it.stake) : `${it.transfers ? t('act.move') : ''}${it.transfers && it.closes ? ' + ' : ''}${it.closes ? t('act.closeShort') : ''}`}</li>`).join('')}
-     ${m.fee && FEE ? `<li class="fee">${t('feeLine', { sol: sol(FEE.lamports), to: short(FEE.to) })}</li>` : ''}</ul>
+     ${m.fee && feeNow() ? `<li class="fee">${t('feeLine', { fee: feeText(feeNow()), to: short(feeNow().to) })}</li>` : ''}</ul>
      ${!sims[i]?.ok && sims[i]?.logs ? `${sims[i].logs.some(l => /Stake1111.*failed: custom program error: 0x10/.test(l)) ? `<div class="note warn small">${t('stakeEpochBusy')}</div>` : ''}<pre>${esc(sims[i].logs.slice(-8).join('\n'))}</pre>` : ''}</div>`).join('')}
   ${costs()}
-  ${feeNow() ? `<label class="toggle"><input type="checkbox" data-act="feeAck" ${S.feeAck ? 'checked' : ''}> ${t('feeAck', { sol: sol(FEE.lamports) })}</label>` : ''}
+  ${feeNow() ? `<label class="toggle"><input type="checkbox" data-act="feeAck" ${S.feeAck ? 'checked' : ''}> ${t('feeAck', { fee: feeText(feeNow()) })}</label>${feeNote(feeNow())}` : ''}
   <h3>${t('sigs')}</h3><p class="muted small">${t('sigs.body')}</p>
   ${ready ? `${signerRow('fee', sess?.feePayer || S.feePayer, feeSigned)}${signerRow('auth', sess?.authority || S.compromised, authSigned)}` : `<div class="note">${t('ackFirst')}</div>`}
   ${sess?.setupSig ? `<p class="small muted">${t('nonceReady')} <a href="${txLink(sess.setupSig)}" target="_blank" rel="noopener">Solscan ↗</a></p>` : ''}

@@ -51,6 +51,7 @@ await page.addInitScript(({ first, rpc }) => {
   window.__switch = (pk) => { current = pk; (ls.accountChanged || []).forEach(cb => cb({ toString: () => pk })); };
 }, { first: safe.publicKey.toBase58(), rpc: RPC });
 
+if (process.env.BLOCK_PRICE) await page.route(/jup\.ag|coinbase|coingecko|kraken|binance/, r => r.abort('failed'));
 const URL0 = 'http://127.0.0.1:4173/rescuesol/';
 await page.goto(URL0);
 const shot = async (n) => page.screenshot({ path: `test/screens/${n}.png`, fullPage: true });
@@ -78,6 +79,13 @@ await page.click('[data-act=build]');
 await page.waitForSelector('.tx', { timeout: 60000 });
 await shot('3-approve');
 console.log('fee row:', (await page.textContent('.costs')).replace(/\s+/g,' '));
+const feeRow = (await page.textContent('.costs')).replace(/\s+/g, ' ');
+const ackText = await page.textContent('label.toggle:has([data-act=feeAck])');
+console.log('ack:', ackText.trim());
+const wantFallback = !!process.env.BLOCK_PRICE;
+const feeOk = /\$1\.00 \(≈ [\d.]+ SOL\)/.test(feeRow) && /\$1\.00 \(≈/.test(ackText) && (wantFallback ? /fixed fallback of 0\.017 SOL/.test(feeRow) : /live SOL price of \$/.test(feeRow));
+console.log('FEE UI', feeOk);
+if (!feeOk) { console.log('UI TEST FAILED (fee display)'); process.exit(1); }
 await page.locator('[data-act=feeAck]').check();
 // pass 1: safe wallet signs (prepares nonce, partial-signs)
 await page.click('[data-act=sign][data-role=fee]');

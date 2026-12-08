@@ -9,8 +9,14 @@
 // instruction is added to any transaction and the UI shows "No service fee".
 export const FEE_ADDRESS = 'ERGBWwNQy13vWLKoXMngXkS2KEYbHYKiAmX7WRGw8s8K';
 
-// Service fee in lamports (1 SOL = 1_000_000_000 lamports). 5_000_000 = 0.005 SOL.
-export const FEE_LAMPORTS = 5_000_000;
+// Service fee per recovery session, in US dollars. It is paid in SOL by the safe wallet; the SOL amount is
+// computed from a live SOL/USD price when the plan is built (src/core/price.js).
+export const FEE_USD = 1;
+
+// Used ONLY when no price source answers: 17_000_000 lamports = 0.017 SOL (about $1 at ~$60/SOL).
+// The UI says so when it falls back. (Kept exported as FEE_LAMPORTS for tests.)
+export const FEE_FALLBACK_LAMPORTS = 17_000_000;
+export const FEE_LAMPORTS = FEE_FALLBACK_LAMPORTS;
 
 // Default RPC for mainnet. Keyless, allows browser (CORS) requests and supports
 // getTokenAccountsByOwner for both the SPL Token and Token-2022 programs.
