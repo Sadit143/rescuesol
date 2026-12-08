@@ -26,6 +26,10 @@ o = buildOverview({ wallet: { ...w('nonce', 500_000_000), nonceRecoverable: true
 checks.nonce_own = o.stuckLamports === 0 && !ids(o).includes('stuckSol') && !ids(o).includes('nonceAttacker') && ids(o).includes('nonceMove') && o.nonceLamports === 600_000_000 && o.counts.noncesMovable === 2 && o.counts.movable === 2 && o.blocked.some(b => b.type === 'nonce');
 o = buildOverview({ wallet: { ...w('nonce', 300_000_000), nonceRecoverable: false, nonceAuthority: 'ATT' }, items: [tok()], stakes: [], domains: [], nonces: [{ address: 'N0', lamports: 300_000_000, canTransfer: false, isSelf: true, blocker: 'nonce-attacker' }], noncesUnavailable: true, rentInTokenAccounts: 0 });
 checks.nonce_attacker = o.stuckLamports === 300_000_000 && ids(o).includes('nonceAttacker') && o.actions.find(a => a.id === 'nonceAttacker').params.auth === 'ATT' && ids(o).includes('nonceUnavailable') && !ids(o).includes('nonceMove');
+o = buildOverview({ wallet: w('normal', 0), items: [], stakes: [], domains: [], rentInTokenAccounts: 0, defi: {
+  jup: [{ address: 'E1', amount: 5_000_000n, canWithdraw: true, partials: [{ address: 'P1', amount: 1_000_000n, canWithdraw: true }], isMaxLock: false }, { address: 'E2', amount: 1n, canWithdraw: false, partials: [], isMaxLock: true }],
+  positions: [{ protocol: 'orca-whirlpool', name: 'Orca Whirlpool', mint: 'M', movable: true }], explain: [{ protocol: 'kamino-lend', name: 'Kamino Lend', address: 'K1' }], unavailable: true } });
+checks.defi = o.counts.jupMovable === 2 && o.counts.jupStakes === 2 && o.counts.positionNfts === 1 && o.counts.movable === 2 && ids(o).includes('jupMove') && ids(o).includes('jupLocked') && ids(o).includes('defiNft') && ids(o).includes('defiExplain') && ids(o).includes('defiUnavailable') && o.actions.find(a => a.id === 'jupMove').params.amount === 6 && o.blocked.some(b => b.type === 'jup' && b.reasons[0] === 'jup-maxlock') && o.blocked.some(b => b.type === 'defi');
 console.log(checks);
 const bad = Object.entries(checks).filter(([, v]) => !v).map(([k]) => k);
 console.log(bad.length ? 'FAILED: ' + bad.join(', ') : 'ALL OVERVIEW CHECKS PASSED');

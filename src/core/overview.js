@@ -2,7 +2,8 @@
 const movableItem = (i) => i.canTransfer || i.canClose;
 
 export function buildOverview(scan) {
-  const w = scan.wallet, items = scan.items || [], stakes = scan.stakes || [], domains = scan.domains || [], cnfts = scan.cnfts || [], nonces = scan.nonces || [];
+  const w = scan.wallet, items = scan.items || [], stakes = scan.stakes || [], domains = scan.domains || [], cnfts = scan.cnfts || [], nonces = scan.nonces || [], defi = scan.defi || { jup: [], positions: [], explain: [] };
+  const jupOk = defi.jup.flatMap(e => [...(e.canWithdraw ? [{ address: e.address, amount: e.amount }] : []), ...e.partials.filter(p => p.canWithdraw).map(p => ({ address: p.address, amount: p.amount }))]);
   const toks = items.filter(i => !i.isNft), nfts = items.filter(i => i.isNft);
   const counts = {
     tokens: toks.length, tokensMovable: toks.filter(movableItem).length,
@@ -10,10 +11,11 @@ export function buildOverview(scan) {
     stakes: stakes.length, stakesActionable: stakes.filter(s => s.defaultMode).length,
     domains: domains.length, domainsMovable: domains.filter(d => d.canTransfer).length,
     cnfts: cnfts.length, cnftsMovable: cnfts.filter(c => c.canTransfer).length,
+    jupMovable: jupOk.length, jupStakes: defi.jup.length, positionNfts: defi.positions.length, defiExplain: defi.explain.length,
     nonces: nonces.length, noncesMovable: nonces.filter(n => n.canTransfer).length,
   };
-  counts.movable = counts.tokensMovable + counts.nftsMovable + counts.stakesActionable + counts.domainsMovable + counts.cnftsMovable + counts.noncesMovable;
-  counts.found = counts.tokens + counts.nfts + counts.stakes + counts.domains + counts.cnfts + counts.nonces;
+  counts.movable = counts.tokensMovable + counts.nftsMovable + counts.stakesActionable + counts.domainsMovable + counts.cnftsMovable + counts.noncesMovable + counts.jupMovable;
+  counts.found = counts.tokens + counts.nfts + counts.stakes + counts.domains + counts.cnfts + counts.nonces + counts.jupStakes + counts.defiExplain;
   const stakeLamports = stakes.reduce((s, x) => s + Number(x.lamports), 0);
   const stakeWithdrawable = stakes.filter(x => x.can.withdraw).reduce((s, x) => s + Number(x.lamports), 0);
   const stuckLamports = w.kind !== 'normal' && w.kind !== 'empty' && !w.nonceRecoverable ? w.lamports : 0;
@@ -28,6 +30,9 @@ export function buildOverview(scan) {
   for (const c of cnfts) if (!c.canTransfer) blocked.push({ type: 'cnft', address: c.address, name: c.name || 'cNFT', reasons: [c.blocker || 'unknown'] });
 
   for (const n of nonces) if (!n.canTransfer) blocked.push({ type: 'nonce', address: n.address, name: 'Nonce account', reasons: [n.blocker || 'unknown'] });
+
+  for (const e of defi.jup) if (!e.canWithdraw && !e.partials.some(p => p.canWithdraw)) blocked.push({ type: 'jup', address: e.address, name: 'Jupiter Stake', reasons: [e.isMaxLock ? 'jup-maxlock' : 'jup-locked'] });
+  for (const x of defi.explain) blocked.push({ type: 'defi', address: x.address, name: x.name, reasons: ['defi-manual'] });
 
   const warnings = {
     permanentDelegate: items.filter(i => (i.warnings || []).includes('permanent-delegate')).length,
@@ -49,6 +54,11 @@ export function buildOverview(scan) {
   if (warnings.transferFee) act('transferFee', 'info', { n: warnings.transferFee });
   if (stuckLamports > 0) act('stuckSol', 'urgent', { lamports: stuckLamports, kind: w.kind });
   else if (w.kind === 'normal' && w.lamports > 0) act('normalSol', 'info', { lamports: w.lamports });
+  if (jupOk.length) act('jupMove', 'todo', { n: jupOk.length, amount: jupOk.reduce((s, x) => s + Number(x.amount), 0) / 1e6 });
+  if (defi.jup.some(e => !e.canWithdraw && !e.partials.some(p => p.canWithdraw))) act('jupLocked', 'info', { n: defi.jup.filter(e => !e.canWithdraw && !e.partials.some(p => p.canWithdraw)).length });
+  if (defi.positions.length) act('defiNft', 'todo', { n: defi.positions.length });
+  if (defi.explain.length) act('defiExplain', 'urgent', { n: defi.explain.length, names: [...new Set(defi.explain.map(x => x.name))].join(', ') });
+  if (defi.unavailable) act('defiUnavailable', 'info');
   if (nonceLamports > 0) act('nonceMove', 'todo', { lamports: nonceLamports, n: counts.noncesMovable });
   if (w.kind === 'nonce' && !w.nonceRecoverable) act('nonceAttacker', 'urgent', { auth: w.nonceAuthority || '?' });
   if (scan.noncesUnavailable) act('nonceUnavailable', 'info');

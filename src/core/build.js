@@ -8,6 +8,7 @@ import {
 import { buildDomainGroups } from './domains.js';
 import { buildCnftGroups } from './cnft.js';
 import { buildNonceGroups } from './nonce.js';
+import { buildDefiGroups } from './defi.js';
 import {
   createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync,
   createTransferCheckedInstruction, createCloseAccountInstruction,
@@ -86,6 +87,7 @@ export async function buildGroups(connection, { scan, receiver, feePayer, closeA
   groups.push(...buildStakeGroups({ scan, receiver: recv, owner, select, stakeModes }));
   groups.push(...buildDomainGroups({ scan, receiver: recv, owner, select }));
   groups.push(...buildNonceGroups({ scan, receiver: recv, owner, select, nonceModes }));
+  groups.push(...await buildDefiGroups(connection, { scan, receiver: recv.toBase58(), owner: owner.toBase58(), payer: payer.toBase58(), select }));
   // compressed NFTs: each needs a Merkle proof; a transaction too large for its proof (deep tree without canopy) is skipped and reported
   const skipped = [];
   for (const g of await buildCnftGroups(connection, { scan, receiver: recv.toBase58(), owner: owner.toBase58(), payer: payer.toBase58(), select, das })) {

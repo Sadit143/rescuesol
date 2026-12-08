@@ -9,6 +9,7 @@ import {
 import { scanDomains } from './domains.js';
 import { makeDas, scanCnfts } from './cnft.js';
 import { scanNonces } from './nonce.js';
+import { scanDefi } from './defi.js';
 import { unpack as unpackTokenMetadata } from '@solana/spl-token-metadata';
 
 export const METADATA_PROGRAM_ID = new PublicKey('metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s');
@@ -258,7 +259,8 @@ export async function scanWallet(connection, address, { onProgress = () => {}, m
   const nowSec = Math.floor(Date.now() / 1000);
   const stakes = stakeList.map(({ pubkey, account }) => parseStakeAccount(pubkey, account, owner, epochInfo.epoch ?? 0, nowSec)).filter(Boolean)
     .sort((a, b) => (b.lamports > a.lamports ? 1 : -1));
-  return { address: owner.toBase58(), wallet, solDirectlyRecoverable, items, rentInTokenAccounts, partial, stakes, stakePartial, domains, domainsPartial, cnfts, cnftsUnavailable, cnftsTruncated, cnftsWhy, nonces, noncesUnavailable, scannedAt: Date.now(), partialWhy, extraMints, extraDomains };
+  const defi = await scanDefi(connection, owner, { nftItems: items.filter(i => i.isNft) }).catch(() => ({ jup: [], positions: [], explain: [], unavailable: true }));
+  return { address: owner.toBase58(), wallet, defi, solDirectlyRecoverable, items, rentInTokenAccounts, partial, stakes, stakePartial, domains, domainsPartial, cnfts, cnftsUnavailable, cnftsTruncated, cnftsWhy, nonces, noncesUnavailable, scannedAt: Date.now(), partialWhy, extraMints, extraDomains };
 }
 
 function unpackTokenMetadataSafe(mint) {

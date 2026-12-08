@@ -16,7 +16,9 @@
     "test:cnft": "node test/cnft-e2e.mjs",
     "test:nonce": "node test/nonce-e2e.mjs",
     "test:sign": "node test/sign-unit.mjs",
-    "test:overview": "node test/overview-test.mjs"
+    "test:defi": "node test/defi-e2e.mjs",
+    "test:overview": "node test/overview-test.mjs",
+    "ui-defi": "node test/ui-defi-scan.mjs"
   },
   "license": "MIT",
   "dependencies": {
