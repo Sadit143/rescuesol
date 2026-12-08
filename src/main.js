@@ -408,7 +408,7 @@ function render() {
    ${S.error ? `<div class="note bad err"><pre>${esc(S.error)}</pre></div>` : ''}
    ${S.busy ? `<div class="busy"><span class="spin"></span>${esc(S.busy)}</div>` : ''}
    ${steps[S.step]()}${howItWorks()}</main>
-   <footer><p>${t('footer.safe')}</p><p><a href="${REPO_URL}" target="_blank" rel="noopener">${t('footer.src')}</a> · ${t('footer.notrack')} · RPC: <span class="mono">${esc(new URL(S.rpc).host)}</span></p><p class="by">by Sazid</p></footer>`;
+   <footer><p>${t('footer.safe')}</p><p><a href="${REPO_URL}" target="_blank" rel="noopener">${t('footer.src')}</a> · ${t('footer.notrack')} · RPC: <span class="mono">${esc(new URL(S.rpc).host)}</span> · build <span class="mono">${typeof __BUILD__ === 'undefined' ? 'dev' : __BUILD__}</span></p><p class="by">by Sazid</p></footer>`;
 }
 
 // ---------------------------------------------------------------- events
