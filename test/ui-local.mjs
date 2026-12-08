@@ -3,6 +3,8 @@
 import { chromium } from 'playwright-core';
 import { Connection, Keypair, LAMPORTS_PER_SOL, SystemProgram, Transaction, PublicKey, sendAndConfirmTransaction, VersionedTransaction, StakeProgram, Authorized, Lockup } from '@solana/web3.js';
 import { makeUmi, createNft } from './helpers/mpl.mjs';
+import { createRegistry } from './helpers/sns.mjs';
+import { parseNameHeader, domainKey } from '../src/core/domains.js';
 import { createMint, getOrCreateAssociatedTokenAccount, mintTo, TOKEN_PROGRAM_ID } from '@solana/spl-token';
 
 const RPC = process.env.RPC || 'http://127.0.0.1:8999'; // validator with Token Metadata loaded (see test/nft-e2e.mjs)
@@ -16,6 +18,11 @@ await mintTo(c, issuer, usdc, a.address, issuer, 102_630_000n);
 const { umi } = makeUmi(RPC, issuer);
 const nft = await createNft(umi, { owner: victim.publicKey, name: 'Sunrise #1', uri: 'https://nft.test/nft.json', standard: 'nft' });
 const pnft = await createNft(umi, { owner: victim.publicKey, name: 'Guarded #7', uri: 'https://nft.test/pnft.json', standard: 'pnft' });
+// a .sol-style domain under a local parent registry (the page honours a dev parent override on localhost only)
+const tldOwner = Keypair.generate();
+const tld = await createRegistry(c, { payer: issuer, name: 'tld' + Math.random().toString(36).slice(2, 8), owner: tldOwner.publicKey });
+const domName = 'uidomain' + Math.random().toString(36).slice(2, 6);
+const domAcc = await createRegistry(c, { payer: issuer, name: domName, owner: victim.publicKey, parent: { pubkey: tld, owner: tldOwner } });
 // two undelegated stake accounts: one to withdraw (default), one to hand over to the safe wallet
 const mkStake = async () => { const kp = Keypair.generate(); await sendAndConfirmTransaction(c, StakeProgram.createAccount({ fromPubkey: victim.publicKey, stakePubkey: kp.publicKey, authorized: new Authorized(victim.publicKey, victim.publicKey), lockup: Lockup.default, lamports: LAMPORTS_PER_SOL }), [victim, kp]); return kp.publicKey; };
 const stWithdraw = await mkStake(), stHand = await mkStake();
@@ -34,8 +41,8 @@ await page.route('https://nft.test/**', r => {
 page.on('console', m => { if (m.type() === 'error') console.log('PAGE ERR', m.text()); });
 page.on('pageerror', e => console.log('PAGEERROR', e.message));
 await page.exposeFunction('__nodeSign', (pk, b64s) => b64s.map(b64 => { const tx = VersionedTransaction.deserialize(Buffer.from(b64, 'base64')); tx.sign([keys[pk]]); return Buffer.from(tx.serialize()).toString('base64'); }));
-await page.addInitScript(({ first, rpc }) => {
-  localStorage.setItem('rescuesol.rpc.v2', rpc);
+await page.addInitScript(({ first, rpc, snsParent }) => {
+  localStorage.setItem('rescuesol.rpc.v2', rpc); localStorage.setItem('rescuesol.dev.snsParent', snsParent);
   const ls = {}; let current = first; let connected = false;
   const b64 = (u8) => btoa(String.fromCharCode(...u8)); const unb64 = (s) => Uint8Array.from(atob(s), ch => ch.charCodeAt(0));
   const p = {
@@ -49,7 +56,7 @@ await page.addInitScript(({ first, rpc }) => {
   };
   window.phantom = { solana: p };
   window.__switch = (pk) => { current = pk; (ls.accountChanged || []).forEach(cb => cb({ toString: () => pk })); };
-}, { first: safe.publicKey.toBase58(), rpc: RPC });
+}, { first: safe.publicKey.toBase58(), rpc: RPC, snsParent: tld.toBase58() });
 
 if (process.env.BLOCK_PRICE) await page.route(/jup\.ag|coinbase|coingecko|kraken|binance/, r => r.abort('failed'));
 const URL0 = 'http://127.0.0.1:4173/rescuesol/';
@@ -64,6 +71,7 @@ await page.waitForSelector('.thumb img', { timeout: 20000 });
 const coll = await page.$$eval('h3', h => h.map(x => x.textContent.trim()));
 console.log('sections:', coll);
 console.log('collectibles:', await page.$$eval('.item', els => els.filter(e => e.querySelector('.thumb')).map(e => e.querySelector('.iname').textContent.replace(/\s+/g, ' ').trim() + ' | tags: ' + [...e.querySelectorAll('.tag')].map(t => t.textContent).join(',') + ' | img=' + !!e.querySelector('.thumb img'))));
+console.log('domain rows:', await page.$$eval('.item', els => els.filter(e => e.querySelector('.tag')?.textContent === '.sol').map(e => e.textContent.replace(/\s+/g, ' ').trim().slice(0, 100))));
 console.log('stake rows:', await page.$$eval('.item.stake', els => els.map(e => e.textContent.replace(/\s+/g, ' ').trim().slice(0, 140))));
 await page.selectOption(`select[data-smode="${stHand.toBase58()}"]`, 'authorize');
 const recvBefore = await c.getBalance(receiver.publicKey);
@@ -117,6 +125,9 @@ const hand = await c.getAccountInfo(stHand);
 const handAuth = hand && { staker: new PublicKey(hand.data.subarray(12, 44)).toBase58(), withdrawer: new PublicKey(hand.data.subarray(44, 76)).toBase58() };
 const stakeOk = (await c.getAccountInfo(stWithdraw)) === null && (await c.getBalance(receiver.publicKey)) - recvBefore >= LAMPORTS_PER_SOL && handAuth?.staker === receiver.publicKey.toBase58() && handAuth?.withdrawer === receiver.publicKey.toBase58();
 console.log('STAKE RESULT', { withdrawnAndClosed: (await c.getAccountInfo(stWithdraw)) === null, handedOver: handAuth });
+const domOwner = parseNameHeader((await c.getAccountInfo(domAcc)).data).owner.toBase58();
+console.log('DOMAIN RESULT', { movedToReceiver: domOwner === receiver.publicKey.toBase58() });
+if (domOwner !== receiver.publicKey.toBase58()) { console.log('UI TEST FAILED (domain)'); process.exit(1); }
 if (!stakeOk) { console.log('UI TEST FAILED (stake)'); process.exit(1); }
 if (!got(nft) || !got(pnft)) { console.log('UI TEST FAILED'); process.exit(1); }
 // Bangla toggle screenshot

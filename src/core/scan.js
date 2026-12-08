@@ -6,6 +6,7 @@ import {
   getTransferHook, getExtensionTypes, ExtensionType, getPermanentDelegate,
   getExtensionData, getAccountLenForMint,
 } from '@solana/spl-token';
+import { scanDomains } from './domains.js';
 import { unpack as unpackTokenMetadata } from '@solana/spl-token-metadata';
 
 export const METADATA_PROGRAM_ID = new PublicKey('metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s');
@@ -102,7 +103,7 @@ export function classifyWallet(info) {
  * Scan a wallet. Returns { address, wallet, items, solRecoverable }
  * items: one per token account with a `status` and `actions` the builder can do.
  */
-export async function scanWallet(connection, address, { onProgress = () => {}, maxHistory = 200, extraMints = [] } = {}) {
+export async function scanWallet(connection, address, { onProgress = () => {}, maxHistory = 200, extraMints = [], extraDomains = [], snsParent = undefined } = {}) {
   const owner = new PublicKey(address);
   const info = await connection.getAccountInfo(owner, 'confirmed');
   const wallet = classifyWallet(info);
@@ -243,10 +244,13 @@ export async function scanWallet(connection, address, { onProgress = () => {}, m
     stakePartial = true;
     try { stakeList = await discoverStakeAccounts(connection, await getHist()); } catch { stakeList = []; }
   }
+  // .sol domains (Bonfida SNS) controlled by this key
+  let domains = [], domainsPartial = false;
+  try { ({ domains, partial: domainsPartial } = await scanDomains(connection, owner, { extraNames: extraDomains, ...(snsParent ? { parent: snsParent } : {}) })); } catch { domainsPartial = true; }
   const nowSec = Math.floor(Date.now() / 1000);
   const stakes = stakeList.map(({ pubkey, account }) => parseStakeAccount(pubkey, account, owner, epochInfo.epoch ?? 0, nowSec)).filter(Boolean)
     .sort((a, b) => (b.lamports > a.lamports ? 1 : -1));
-  return { address: owner.toBase58(), wallet, solDirectlyRecoverable, items, rentInTokenAccounts, partial, stakes, stakePartial, scannedAt: Date.now(), partialWhy, extraMints };
+  return { address: owner.toBase58(), wallet, solDirectlyRecoverable, items, rentInTokenAccounts, partial, stakes, stakePartial, domains, domainsPartial, scannedAt: Date.now(), partialWhy, extraMints, extraDomains };
 }
 
 function unpackTokenMetadataSafe(mint) {

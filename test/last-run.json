@@ -1,21 +1,21 @@
 {
   "rpc": "http://127.0.0.1:8899",
   "txs": {
-    "victim1_assign_to_memo": "4a1ApzxDiKpnA4pVjjbL4gRyfPTZ55E77U2JiZeRFfCQr2oGeRbGR95cksgkZY9GWZFHJshsN5Um6XdnuEpNbQVo",
-    "victim2_attacker_nonce": "2sd4S838WoG8rbsgwBKjfz3qCwmXyympYcTRJAXXhDg7RavtcgySuaif6bNy6v9dVi3twhASXRghTiAn3RtqyR8",
-    "victim1_nonce_setup": "5M9qNSVyd18EvzzbznNj5ZhGzhjBgmzGWf6UWs7aB3cqTNmG1rKSRDM9i8ikQ5vgUkcHvNi9L7vqThdt9jDXqP7s",
-    "victim1_recovery_tx1": "2QjrtvRHnYiDy1XpYNLME75M9UEjH7TxMkBvvZcXH2SubtLgoM6qdPWm4QGbc2C6LwEtgWEyfVnSWoYeAioDRjmo",
-    "victim1_recovery_tx2": "Sw8uxqu1r5rMB2VuFDrvYmrKXhXRd8i4ofA1nGRE2r6eRuoywoRf5Fsz8JnF4c7Mf1WGiYokvBZLqk3LbekEwjQ",
-    "victim1_recovery_tx3": "3NfLiwEBfqmjoW614jHwRF79kJoiVbT7jPEYtyEgRPfzfFWBW6KTaseSVERzFMXT5rHJaVmMj8dc8bisWKqaTL6L",
-    "victim1_nonce_cleanup": "5a3hrSo36MriDgSKWCReJQcRmPE8qRboeYxbFT3vnAoWwd1oQvrD3YK91vmEWtw3EetgujK44c6BNSRXxXKVwrfQ",
-    "victim2_recovery_tx1": "2bxWX7Arf14iFNGvgJ8QUoDo8Sf8HmnM6HeiD5z6Dka7S2jXYubuwrefHXg7aLGteXEoJYVyxs1XjxwANpd1vwsR"
+    "victim1_assign_to_memo": "oeKRCDZH3khejS39rDXwX1S25BSRbsnbf7HGAsDXsQzs8YhnfgnEZ7vnNtCfjHwFSa34F4difg1i9TAR66pRTUq",
+    "victim2_attacker_nonce": "46F8Vu2yYYWsfjo7DxpiGd8SbjCSaef9yL9jjSsdjbUe953Sb7rTPWUqeLMXsbagmDQRAt85jzBVVyRFvVMPGsZB",
+    "victim1_nonce_setup": "4Mx8Ng3WEnbr3dekREkbP6QoU7sYQaqrDQzAA9h3hGKi7Xn6hqPTk39DdWitMEL3aTZpD3P27TEgteNFzTwK72Jw",
+    "victim1_recovery_tx1": "51vUbLQnKtKMmNL6vsusQeAfXGhT7pphZtXgSjRUDbcJTreqz5zxSSQByZaPtd2f2pNkgopRz1ftdykND827r5AA",
+    "victim1_recovery_tx2": "2P4QF3BGsd7m3UgDp55tqet1nvBd75yGcx9wpvXxqumf5NcgdTcNtjU9ftQwULW9hLguCf6ZVyphDoHrj4ZsHa5U",
+    "victim1_recovery_tx3": "3JNZGbEaKPv725QAmWcot9LBgiUYHC9H774Lq41mjp2TyYSJZ7mjrRZNYwJSEuVbiNsctULGYP9w7d277F8ndtj1",
+    "victim1_nonce_cleanup": "3mnoQadgpgeFkLWhLeQ58Vgy5Az2VYGTDvuTp8Hz7a65U9kjGW4nYNXHwXyciZbXA4xVhG7BuAdCeiSBcAckSone",
+    "victim2_recovery_tx1": "2Np1sYW41RMjUvZnZMRcwTEkiahK6HwtqathstLAppewFcxGkLgfspc3aTt7AWsHWRdBkXEfiCUaSXLgWtGRKZ3X"
   },
   "keys": {
-    "safe": "HiauYfw8vU3svkocap7ceYnDM7fMxa1npgvt2JSzWee4",
-    "victim1": "5kVznXEjzmqX2drsbyjhTucu23tTbyTfbbApipsZ9WTi",
-    "victim2": "4vzVMj1atxvargtt65kxMyxPuU3Lp6Yh3oXgyC1CZ1hA",
-    "receiver": "G33SZhRZtN2agSsRdibSiNpcAP4sT5pkvYH1bCmEpJnz",
-    "feeWallet": "5bNT4hq7BwR8pdHJzhJS7p69E4htzrQXwtCpqYj8Y6Hh"
+    "safe": "HkVALFg4vPzcPh3sLQzbJw7jAvuPFuWsRtCJupibN8Zt",
+    "victim1": "A384FdWc6zPWUYKvzGdFwH7g6kXLau2iEv3ZzwvmyUJ3",
+    "victim2": "AGeZSkzhS2eYomV5t8dv2ZTk2vdkBnXCN4yMhqpMUFHn",
+    "receiver": "aKdwA1ei7Uwk1P8tyxjrGNvBj4wW9Hu9UNE6EwSFSJn",
+    "feeWallet": "H8B7zpnP5aUBuL7d6ABN3ftpjimvTRxHht6V8XVSWf2c"
   },
   "victim1_fee_payment_error": "Transaction simulation failed: This account may not be used to pay transaction fees",
   "victim2_fee_payment_error": "Transaction simulation failed: Error processing Instruction 0: invalid program argument",
@@ -29,7 +29,7 @@
     "fee_address_got_2x_fee": true,
     "victim_sol_untouched": true,
     "receiver_sol_from_closed_accounts_and_wsol": 78668240,
-    "safe_sol_left": 1965339722
+    "safe_sol_left": 1941339493
   },
   "ok": true
 }

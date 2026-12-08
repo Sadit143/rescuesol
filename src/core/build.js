@@ -5,6 +5,7 @@ import {
   PublicKey, SystemProgram, ComputeBudgetProgram, TransactionMessage, VersionedTransaction,
   NONCE_ACCOUNT_LENGTH, NonceAccount, Keypair, TransactionInstruction, StakeProgram, StakeAuthorizationLayout,
 } from '@solana/web3.js';
+import { buildDomainGroups } from './domains.js';
 import {
   createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync,
   createTransferCheckedInstruction, createCloseAccountInstruction,
@@ -79,6 +80,7 @@ export async function buildGroups(connection, { scan, receiver, feePayer, closeA
     groups.push({ item: it, ixs, transfers, closes, moves: transfers || closes, ataExists: !!ataInfos[k], ataRent, recordRent, rentBack: closes ? it.lamports : 0, receiverAta: ata.toBase58() });
   }
   groups.push(...buildStakeGroups({ scan, receiver: recv, owner, select, stakeModes }));
+  groups.push(...buildDomainGroups({ scan, receiver: recv, owner, select }));
   return groups;
 }
 

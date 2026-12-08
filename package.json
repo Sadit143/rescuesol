@@ -11,11 +11,13 @@
     "test:e2e": "node test/e2e.mjs",
     "test:ui": "node test/ui-local.mjs",
     "test:nft": "node test/nft-e2e.mjs",
-    "test:stake": "node test/stake-e2e.mjs"
+    "test:stake": "node test/stake-e2e.mjs",
+    "test:domains": "node test/domains-e2e.mjs"
   },
   "license": "MIT",
   "dependencies": {
     "@noble/curves": "1.9.7",
+    "@noble/hashes": "1.8.2",
     "@solana/spl-token": "0.4.15",
     "@solana/web3.js": "1.99.0",
     "buffer": "6.0.3"

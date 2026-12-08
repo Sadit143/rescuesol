@@ -5,8 +5,8 @@ import * as B from '../../src/core/build.js';
 
 const walletSign = (vtx, kp) => { const copy = VersionedTransaction.deserialize(vtx.serialize()); copy.sign([kp]); return copy; };
 
-export async function recoverAll(c, { victim, safe, receiver, fee, useNonce = false, select = null, stakeModes = {}, log = () => {} }) {
-  const scan = await scanWallet(c, victim.publicKey.toBase58());
+export async function recoverAll(c, { victim, safe, receiver, fee, useNonce = false, select = null, stakeModes = {}, snsParent, log = () => {} }) {
+  const scan = await scanWallet(c, victim.publicKey.toBase58(), { snsParent });
   const groups = await B.buildGroups(c, { scan, receiver: receiver.publicKey.toBase58(), feePayer: safe.publicKey.toBase58(), closeAccounts: true, select, stakeModes });
   fee = B.effectiveFee(groups, fee);
   const cuPrice = 0;
