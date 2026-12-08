@@ -22,6 +22,10 @@ o = buildOverview({ wallet: w('reassigned', 0), items: [], stakes: [], domains: 
 checks.cnfts = o.counts.cnfts === 26 && o.counts.cnftsMovable === 25 && o.counts.movable === 25 && ids(o).includes('cnftMany') && ids(o).includes('cnftTruncated') && o.blocked.some(b => b.type === 'cnft' && b.reasons[0] === 'frozen') && !ids(o).includes('nothingFound');
 o = buildOverview({ wallet: w('normal', 0), items: [], stakes: [], domains: [], cnfts: [], cnftsUnavailable: true, rentInTokenAccounts: 0 });
 checks.cnft_unavailable = ids(o).includes('cnftUnavailable') && !ids(o).includes('cnftMany');
+o = buildOverview({ wallet: { ...w('nonce', 500_000_000), nonceRecoverable: true }, items: [], stakes: [], domains: [], nonces: [{ address: 'N0', lamports: 500_000_000, canTransfer: true, isSelf: true }, { address: 'N1', lamports: 100_000_000, canTransfer: true }, { address: 'N2', lamports: 1, canTransfer: false, blocker: 'nonce-attacker' }], rentInTokenAccounts: 0 });
+checks.nonce_own = o.stuckLamports === 0 && !ids(o).includes('stuckSol') && !ids(o).includes('nonceAttacker') && ids(o).includes('nonceMove') && o.nonceLamports === 600_000_000 && o.counts.noncesMovable === 2 && o.counts.movable === 2 && o.blocked.some(b => b.type === 'nonce');
+o = buildOverview({ wallet: { ...w('nonce', 300_000_000), nonceRecoverable: false, nonceAuthority: 'ATT' }, items: [tok()], stakes: [], domains: [], nonces: [{ address: 'N0', lamports: 300_000_000, canTransfer: false, isSelf: true, blocker: 'nonce-attacker' }], noncesUnavailable: true, rentInTokenAccounts: 0 });
+checks.nonce_attacker = o.stuckLamports === 300_000_000 && ids(o).includes('nonceAttacker') && o.actions.find(a => a.id === 'nonceAttacker').params.auth === 'ATT' && ids(o).includes('nonceUnavailable') && !ids(o).includes('nonceMove');
 console.log(checks);
 const bad = Object.entries(checks).filter(([, v]) => !v).map(([k]) => k);
 console.log(bad.length ? 'FAILED: ' + bad.join(', ') : 'ALL OVERVIEW CHECKS PASSED');

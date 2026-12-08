@@ -35,10 +35,13 @@ export function makeDas(urls) {
     urls: list,
     async call(method, positional, named) {
       let last = null;
-      for (const url of list) {
-        const positionalFirst = /twnodes/.test(url);
-        for (const params of positionalFirst ? [positional, named] : [named, positional]) {
-          try { return await rpc(url, method, params); } catch (e) { last = e; if (e?.name === 'AbortError') break; }
+      for (let attempt = 0; attempt < 2; attempt++) { // one retry: the free endpoint sometimes drops a request under load
+        if (attempt) await new Promise(r => setTimeout(r, 1200));
+        for (const url of list) {
+          const positionalFirst = /twnodes/.test(url);
+          for (const params of positionalFirst ? [positional, named] : [named, positional]) {
+            try { return await rpc(url, method, params); } catch (e) { last = e; if (e?.name === 'AbortError') break; }
+          }
         }
       }
       throw last || new Error('No DAS endpoint available');

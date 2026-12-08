@@ -2,7 +2,7 @@
 const movableItem = (i) => i.canTransfer || i.canClose;
 
 export function buildOverview(scan) {
-  const w = scan.wallet, items = scan.items || [], stakes = scan.stakes || [], domains = scan.domains || [], cnfts = scan.cnfts || [];
+  const w = scan.wallet, items = scan.items || [], stakes = scan.stakes || [], domains = scan.domains || [], cnfts = scan.cnfts || [], nonces = scan.nonces || [];
   const toks = items.filter(i => !i.isNft), nfts = items.filter(i => i.isNft);
   const counts = {
     tokens: toks.length, tokensMovable: toks.filter(movableItem).length,
@@ -10,12 +10,14 @@ export function buildOverview(scan) {
     stakes: stakes.length, stakesActionable: stakes.filter(s => s.defaultMode).length,
     domains: domains.length, domainsMovable: domains.filter(d => d.canTransfer).length,
     cnfts: cnfts.length, cnftsMovable: cnfts.filter(c => c.canTransfer).length,
+    nonces: nonces.length, noncesMovable: nonces.filter(n => n.canTransfer).length,
   };
-  counts.movable = counts.tokensMovable + counts.nftsMovable + counts.stakesActionable + counts.domainsMovable + counts.cnftsMovable;
-  counts.found = counts.tokens + counts.nfts + counts.stakes + counts.domains + counts.cnfts;
+  counts.movable = counts.tokensMovable + counts.nftsMovable + counts.stakesActionable + counts.domainsMovable + counts.cnftsMovable + counts.noncesMovable;
+  counts.found = counts.tokens + counts.nfts + counts.stakes + counts.domains + counts.cnfts + counts.nonces;
   const stakeLamports = stakes.reduce((s, x) => s + Number(x.lamports), 0);
   const stakeWithdrawable = stakes.filter(x => x.can.withdraw).reduce((s, x) => s + Number(x.lamports), 0);
-  const stuckLamports = w.kind !== 'normal' && w.kind !== 'empty' ? w.lamports : 0;
+  const stuckLamports = w.kind !== 'normal' && w.kind !== 'empty' && !w.nonceRecoverable ? w.lamports : 0;
+  const nonceLamports = nonces.filter(n => n.canTransfer).reduce((s, n) => s + n.lamports, 0);
 
   // things that cannot be moved, with the reason
   const blocked = [];
@@ -24,6 +26,8 @@ export function buildOverview(scan) {
   for (const d of domains) if (!d.canTransfer) blocked.push({ type: 'domain', address: d.address, name: d.name || 'Domain', reasons: [d.blocker || 'class'] });
 
   for (const c of cnfts) if (!c.canTransfer) blocked.push({ type: 'cnft', address: c.address, name: c.name || 'cNFT', reasons: [c.blocker || 'unknown'] });
+
+  for (const n of nonces) if (!n.canTransfer) blocked.push({ type: 'nonce', address: n.address, name: 'Nonce account', reasons: [n.blocker || 'unknown'] });
 
   const warnings = {
     permanentDelegate: items.filter(i => (i.warnings || []).includes('permanent-delegate')).length,
@@ -45,6 +49,9 @@ export function buildOverview(scan) {
   if (warnings.transferFee) act('transferFee', 'info', { n: warnings.transferFee });
   if (stuckLamports > 0) act('stuckSol', 'urgent', { lamports: stuckLamports, kind: w.kind });
   else if (w.kind === 'normal' && w.lamports > 0) act('normalSol', 'info', { lamports: w.lamports });
+  if (nonceLamports > 0) act('nonceMove', 'todo', { lamports: nonceLamports, n: counts.noncesMovable });
+  if (w.kind === 'nonce' && !w.nonceRecoverable) act('nonceAttacker', 'urgent', { auth: w.nonceAuthority || '?' });
+  if (scan.noncesUnavailable) act('nonceUnavailable', 'info');
   if (scan.cnftsUnavailable) act('cnftUnavailable', 'todo');
   if (counts.cnftsMovable > 20) act('cnftMany', 'info', { n: counts.cnftsMovable });
   if (scan.cnftsTruncated) act('cnftTruncated', 'info');
@@ -56,5 +63,5 @@ export function buildOverview(scan) {
   act('afterwards', 'info');
   act('notCovered', 'info');
 
-  return { wallet: w, counts, stakeLamports, stakeWithdrawable, stuckLamports, rentBack: scan.rentInTokenAccounts || 0, blocked, warnings, actions: a };
+  return { wallet: w, nonceLamports, counts, stakeLamports, stakeWithdrawable, stuckLamports, rentBack: scan.rentInTokenAccounts || 0, blocked, warnings, actions: a };
 }

@@ -30,8 +30,13 @@ const tld = await createRegistry(c, { payer: issuer, name: 'tld' + Math.random()
 const domName = 'uidomain' + Math.random().toString(36).slice(2, 6);
 const domAcc = await createRegistry(c, { payer: issuer, name: domName, owner: victim.publicKey, parent: { pubkey: tld, owner: tldOwner } });
 // two undelegated stake accounts: one to withdraw (default), one to hand over to the safe wallet
+for (;;) { const e = await c.getEpochInfo(); if (e.slotIndex >= 8 && e.slotsInEpoch - e.slotIndex >= 40) break; await new Promise(r => setTimeout(r, 400)); } // stake changes are paused at the start of an epoch
 const mkStake = async () => { const kp = Keypair.generate(); await sendAndConfirmTransaction(c, StakeProgram.createAccount({ fromPubkey: victim.publicKey, stakePubkey: kp.publicKey, authorized: new Authorized(victim.publicKey, victim.publicKey), lockup: Lockup.default, lamports: LAMPORTS_PER_SOL }), [victim, kp]); return kp.publicKey; };
 const stWithdraw = await mkStake(), stHand = await mkStake();
+// two nonce accounts whose authority is the compromised key: one withdrawn (default), one handed over
+const mkNonce = async (sol) => { const kp = Keypair.generate(); await sendAndConfirmTransaction(c, SystemProgram.createNonceAccount({ fromPubkey: issuer.publicKey, noncePubkey: kp.publicKey, authorizedPubkey: victim.publicKey, lamports: sol * LAMPORTS_PER_SOL }), [issuer, kp]); return kp.publicKey; };
+const ncWithdraw = await mkNonce(0.3), ncHand = await mkNonce(0.2);
+await new Promise(r => setTimeout(r, 2500));
 await sendAndConfirmTransaction(c, new Transaction().add(SystemProgram.assign({ accountPubkey: victim.publicKey, programId: MEMO })), [victim]);
 console.log('victim', victim.publicKey.toBase58(), 'safe', safe.publicKey.toBase58(), 'receiver', receiver.publicKey.toBase58());
 
@@ -86,7 +91,7 @@ const tiles = await page.$$eval('.tile', els => els.map(e => e.textContent.repla
 const acts = await page.$$eval('.act', els => els.map(e => e.className.replace('act ', '') + ': ' + e.textContent.replace(/\s+/g, ' ').trim().slice(0, 90)));
 console.log('OVERVIEW tiles', tiles); console.log('OVERVIEW actions', acts);
 await shot('1a-overview');
-const ovOk = tiles.length === 7 && /^1\D/.test(tiles[0]) && /^2\D/.test(tiles[1]) && /^2\D/.test(tiles[2]) && /^1\D/.test(tiles[3]) && /^2\D/.test(tiles[4]) && acts[0].startsWith('urgent: ') && acts.some(a => /stuck/i.test(a)) && acts.some(a => /service fee of \$1\.00/.test(a));
+const ovOk = tiles.length === 8 && /^1\D/.test(tiles[0]) && /^2\D/.test(tiles[1]) && /^2\D/.test(tiles[2]) && /^1\D/.test(tiles[3]) && /^2\D/.test(tiles[4]) && /^2\D/.test(tiles[5]) && acts[0].startsWith('urgent: ') && acts.some(a => /stuck/i.test(a)) && acts.some(a => /service fee of \$1\.00/.test(a));
 console.log('OVERVIEW OK', ovOk);
 if (!ovOk) { console.log('UI TEST FAILED (overview)'); process.exit(1); }
 await page.click('[data-tab=details]');
@@ -97,6 +102,7 @@ console.log('collectibles:', await page.$$eval('.item', els => els.filter(e => e
 console.log('domain rows:', await page.$$eval('.item', els => els.filter(e => e.querySelector('.tag')?.textContent === '.sol').map(e => e.textContent.replace(/\s+/g, ' ').trim().slice(0, 100))));
 console.log('cnft rows:', await page.$$eval('.item', els => els.filter(e => e.querySelector('.tag')?.textContent.startsWith('cNFT')).map(e => e.textContent.replace(/\s+/g, ' ').trim().slice(0, 90))));
 console.log('stake rows:', await page.$$eval('.item.stake', els => els.map(e => e.textContent.replace(/\s+/g, ' ').trim().slice(0, 140))));
+await page.selectOption(`select[data-nmode="${ncHand.toBase58()}"]`, 'authorize');
 await page.selectOption(`select[data-smode="${stHand.toBase58()}"]`, 'authorize');
 const recvBefore = await c.getBalance(receiver.publicKey);
 await page.click('[data-act=to2]');
@@ -152,6 +158,10 @@ console.log('STAKE RESULT', { withdrawnAndClosed: (await c.getAccountInfo(stWith
 const domOwner = parseNameHeader((await c.getAccountInfo(domAcc)).data).owner.toBase58();
 console.log('DOMAIN RESULT', { movedToReceiver: domOwner === receiver.publicKey.toBase58() });
 if (domOwner !== receiver.publicKey.toBase58()) { console.log('UI TEST FAILED (domain)'); process.exit(1); }
+const nonceHandAuth = new PublicKey((await c.getAccountInfo(ncHand)).data.subarray(8, 40)).toBase58();
+const nonceOk = (await c.getAccountInfo(ncWithdraw)) === null && nonceHandAuth === receiver.publicKey.toBase58();
+console.log('NONCE RESULT', { withdrawnAndClosed: (await c.getAccountInfo(ncWithdraw)) === null, handedTo: nonceHandAuth === receiver.publicKey.toBase58() });
+if (!nonceOk) { console.log('UI TEST FAILED (nonce)'); process.exit(1); }
 const cnftMoved = (await cenv.rootOn(cTree)) === cenv.expectedRoot(cTree, new Set([cn1.id, cn2.id]), receiver.publicKey);
 console.log('CNFT RESULT', { bothMovedForeignUntouched: cnftMoved });
 if (!cnftMoved) { console.log('UI TEST FAILED (cnft)'); process.exit(1); }

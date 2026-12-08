@@ -119,15 +119,15 @@ async function doScan() {
     S.compromised = addr;
     if (S.compromised !== S.mintsFor) { S.extraMints = []; S.mintsFor = addr; }
     const progress = (d, n) => { S.busy = t('busy.history', { d, n }); const el = document.querySelector('.busy'); if (el) el.lastChild.textContent = S.busy; };
-    if (addr !== S.domainsFor) { S.extraDomains = []; S.domainsFor = addr; }
-    const scanOpts = { extraMints: S.extraMints, extraDomains: S.extraDomains, snsParent: devSnsParent(), dasUrls: dasUrls(), onProgress: progress };
+    if (addr !== S.domainsFor) { S.extraDomains = []; S.extraNonces = []; S.domainsFor = addr; }
+    const scanOpts = { extraMints: S.extraMints, extraDomains: S.extraDomains, snsParent: devSnsParent(), dasUrls: dasUrls(), extraNonces: S.extraNonces || [], onProgress: progress };
     S.scan = await scanWallet(S.conn, addr, scanOpts);
     // A custom RPC that cannot list token accounts must not hide them: retry once through the public chain.
     if (S.scan.partial && S.rpc !== DEFAULT_RPC) {
       try { const alt = await scanWallet(connFor(DEFAULT_RPC), addr, scanOpts); if (!alt.partial || alt.items.length > S.scan.items.length) { S.scan = alt; S.notice = t('rpcFellBack'); } } catch {}
     }
-    S.stakeModes = {}; S.tab = 'overview';
-    S.select = new Set([...S.scan.items.filter(i => i.canTransfer || i.canClose).map(i => i.address), ...(S.scan.stakes || []).filter(x => x.defaultMode).map(x => x.address), ...(S.scan.domains || []).filter(d => d.canTransfer).map(d => d.address), ...cnftDefaults(S.scan)]);
+    S.stakeModes = {}; S.nonceModes = {}; S.tab = 'overview';
+    S.select = new Set([...S.scan.items.filter(i => i.canTransfer || i.canClose).map(i => i.address), ...(S.scan.stakes || []).filter(x => x.defaultMode).map(x => x.address), ...(S.scan.domains || []).filter(d => d.canTransfer).map(d => d.address), ...cnftDefaults(S.scan), ...(S.scan.nonces || []).filter(n => n.canTransfer).map(n => n.address)]);
     S.plan = null; S.session = null; saveSession();
   });
   // NFT pictures load in the background; the scan result is already usable
@@ -153,7 +153,7 @@ async function buildPlan() {
   await run(t('busy.build'), async () => {
     if (!S.scan || S.scan.address !== S.compromised) S.scan = await scanWallet(S.conn, S.compromised);
     const select = new Set([...S.select]);
-    S.groups = await B.buildGroups(S.conn, { scan: S.scan, receiver: S.receiver, feePayer: S.feePayer, closeAccounts: S.closeAccounts, select, stakeModes: S.stakeModes, das: makeDas(dasUrls()) });
+    S.groups = await B.buildGroups(S.conn, { scan: S.scan, receiver: S.receiver, feePayer: S.feePayer, closeAccounts: S.closeAccounts, select, stakeModes: S.stakeModes, nonceModes: S.nonceModes || {}, das: makeDas(dasUrls()) });
     S.skippedCnfts = S.groups.skipped || [];
     if (!S.groups.length) throw new Error(t('err.nothing'));
     await refreshFee();
@@ -169,7 +169,7 @@ async function buildPlan() {
 
 function txMeta() {
   return S.plan.batches.map((b, i) => ({
-    items: b.groupIdx.map(gi => { const g = S.groups[gi]; return { label: itemLabel(g.item), transfers: g.transfers, closes: g.closes, stake: g.stakeAction || null, domain: !!g.domainTransfer, cnft: !!g.cnftTransfer }; }),
+    items: b.groupIdx.map(gi => { const g = S.groups[gi]; return { label: itemLabel(g.item), transfers: g.transfers, closes: g.closes, stake: g.stakeAction || null, domain: !!g.domainTransfer, cnft: !!g.cnftTransfer, nonce: g.nonceAction || null }; }),
     fee: b.fee, units: b.sim.units, cuLimit: b.cuLimit, n: i + 1,
   }));
 }
@@ -251,7 +251,7 @@ async function cleanupNonces() {
 }
 
 // ---------------------------------------------------------------- rendering
-function itemLabel(i) { if (i.kind === 'cnft') return `${i.name} (cNFT ${short(i.address)})`; if (i.kind === 'domain') return `${t('domainWord')} ${i.name}`; if (i.kind === 'stake') return `${t('stakeWord')} ${short(i.address)} (${i.uiAmount} SOL)`; return i.isNft ? `${i.name !== 'NFT' ? i.name : 'NFT'} ${short(i.mint)}` : `${i.uiAmount} ${i.symbol || short(i.mint)}`; }
+function itemLabel(i) { if (i.kind === 'nonce') return `${t('nonceWord')} ${short(i.address)}`; if (i.kind === 'cnft') return `${i.name} (cNFT ${short(i.address)})`; if (i.kind === 'domain') return `${t('domainWord')} ${i.name}`; if (i.kind === 'stake') return `${t('stakeWord')} ${short(i.address)} (${i.uiAmount} SOL)`; return i.isNft ? `${i.name !== 'NFT' ? i.name : 'NFT'} ${short(i.mint)}` : `${i.uiAmount} ${i.symbol || short(i.mint)}`; }
 
 const connectedList = () => Object.entries(S.keys).filter(([, k]) => k);
 function headerWalletLabel() {
@@ -306,13 +306,13 @@ function walletBadge(w) {
   const map = {
     normal: ['ok', t('w.normal'), t('w.normal.d')],
     reassigned: ['bad', t('w.reassigned'), t('w.reassigned.d', { owner: w.owner })],
-    nonce: ['bad', t('w.nonce'), t('w.nonce.d', { auth: w.nonceAuthority || '?' })],
+    nonce: w.nonceRecoverable ? ['ok', t('w.nonceOk'), t('w.nonceOk.d')] : ['bad', t('w.nonce'), t('w.nonce.d', { auth: w.nonceAuthority || '?' })],
     'system-data': ['bad', t('w.sysdata'), t('w.sysdata.d')],
     empty: ['muted', t('w.empty'), t('w.empty.d')],
   };
   const [cls, title, desc] = map[w.kind];
   return `<div class="status ${cls}"><div><b>${title}</b><p>${esc(desc)}</p>
-  <dl><dt>${t('owner')}</dt><dd class="mono">${esc(w.owner)}</dd><dt>SOL</dt><dd>${sol(w.lamports)} SOL ${w.kind === 'normal' ? '' : `<span class="tag bad">${t('notRecoverable')}</span>`}</dd></dl></div></div>`;
+  <dl><dt>${t('owner')}</dt><dd class="mono">${esc(w.owner)}</dd><dt>SOL</dt><dd>${sol(w.lamports)} SOL ${w.kind === 'normal' || w.nonceRecoverable ? '' : `<span class="tag bad">${t('notRecoverable')}</span>`}</dd></dl></div></div>`;
 }
 
 function itemRow(i) {
@@ -347,6 +347,15 @@ function cnftRow(x) {
     <div class="grow"><div class="iname">${esc(x.name)} <span class="muted mono">${short(x.address)}</span></div>
     <div class="tags"><span class="tag">cNFT${x.version === 'v2' ? ' v2' : ''}</span>${ok ? '' : `<span class="tag bad">${t('ov.r.' + x.blocker)}</span>`}</div>
     <div class="muted small">${ok ? t('sm.cnft') : ''}</div></div><div class="amt">1</div></label>`;
+}
+
+function nonceRow(n) {
+  const ok = n.canTransfer, mode = S.nonceModes?.[n.address] || 'withdraw';
+  return `<div class="item ${ok ? '' : 'disabled'}"><input type="checkbox" data-sel="${esc(n.address)}" ${ok ? '' : 'disabled'} ${S.select.has(n.address) && ok ? 'checked' : ''}>
+    <div class="grow"><div class="iname">${t('nonceWord')} <span class="muted mono">${short(n.address)}</span></div>
+    <div class="tags">${n.isSelf ? `<span class="tag">${t('nc.self')}</span>` : ''}${ok ? '' : `<span class="tag bad">${t('nc.attacker')}</span>`}</div>
+    ${ok ? `<select data-nmode="${esc(n.address)}" aria-label="${t('st.action')}">${['withdraw', 'authorize'].map(m => `<option value="${m}" ${m === mode ? 'selected' : ''}>${t('sm.nonce' + (m === 'authorize' ? 'Authorize' : 'Withdraw'))}</option>`).join('')}</select>` : `<div class="muted small mono">${short(n.authority)}</div>`}</div>
+    <div class="amt">${sol(n.lamports)} SOL</div></div>`;
 }
 
 function domainRow(d) {
@@ -385,6 +394,7 @@ function overviewHtml(sc) {
     tile(c.stakes, t('stakes'), c.stakes ? `${sol(o.stakeLamports)} SOL` : ''),
     tile(c.domains, t('domains'), c.domains ? t('ov.movable', { n: c.domainsMovable }) : ''),
     tile(c.cnfts, t('cnfts'), c.cnfts ? t('ov.movable', { n: c.cnftsMovable }) : ''),
+    ...(c.nonces ? [tile(c.nonces, t('nonces'), t('ov.movable', { n: c.noncesMovable }))] : []),
     tile(`${sol(o.stuckLamports)}`, t('ov.stuck'), o.stuckLamports ? t('notRecoverable') : '—', o.stuckLamports ? 'bad' : ''),
     tile(`${sol(o.rentBack)}`, t('ov.rent'), 'SOL', o.rentBack ? 'ok' : ''),
   ].join('');
@@ -402,9 +412,9 @@ function step1() {
   const sc = S.scan;
   let res = '';
   if (sc) {
-    const movable = [...sc.items.filter(i => i.canTransfer || i.canClose), ...(sc.stakes || []).filter(x => x.defaultMode), ...(sc.domains || []).filter(d => d.canTransfer), ...(sc.cnfts || []).filter(x => x.canTransfer)];
+    const movable = [...sc.items.filter(i => i.canTransfer || i.canClose), ...(sc.stakes || []).filter(x => x.defaultMode), ...(sc.domains || []).filter(d => d.canTransfer), ...(sc.cnfts || []).filter(x => x.canTransfer), ...(sc.nonces || []).filter(n => n.canTransfer)];
     const details = `${walletBadge(sc.wallet)}
-    ${sc.wallet.kind !== 'normal' && sc.wallet.lamports > 0 ? `<div class="note warn">${t('solLost', { sol: sol(sc.wallet.lamports) })}</div>` : ''}
+    ${sc.wallet.kind !== 'normal' && !sc.wallet.nonceRecoverable && sc.wallet.lamports > 0 ? `<div class="note warn">${t('solLost', { sol: sol(sc.wallet.lamports) })}</div>` : ''}
     ${sc.wallet.kind === 'normal' ? `<div class="note">${t('normalHint')}</div>` : ''}
     ${sc.partial ? `<div class="note warn">${t('partialScan')}${sc.partialWhy ? `<div class="small muted mono">${esc(sc.partialWhy)}</div>` : ''}</div>` : ''}
     ${(() => {
@@ -415,11 +425,13 @@ function step1() {
         ${sc.cnfts.filter(x => x.canTransfer).length > CNFT_DEFAULT_MAX ? `<div class="note small">${t('cn.many')}</div>` : ''}
         <div class="row"><button class="linkbtn" data-act="cnftAll">${t('cn.selAll')}</button> · <button class="linkbtn" data-act="cnftNone">${t('cn.selNone')}</button></div>
         <div class="items">${sc.cnfts.map(cnftRow).join('')}</div><p class="small muted">${t('cn.note')}</p>${sc.cnftsTruncated ? `<div class="note small">${t('cn.truncated')}</div>` : ''}` : '';
-      const cnNote = sc.cnftsUnavailable ? `<div class="note warn small">${t('cn.unavailable')}</div>` : '';
+      const nc = sc.nonces?.length ? `<h3>${t('nonces')} (${sc.nonces.length})</h3><div class="items">${sc.nonces.map(nonceRow).join('')}</div><p class="small muted">${t('nc.note')}</p>` : '';
+      const ncNote = sc.noncesUnavailable ? `<div class="note small">${t('nc.unavailable')}</div>` : '';
+      const cnNote = sc.cnftsUnavailable ? `<div class="note warn small">${t('cn.unavailable')}${sc.cnftsWhy ? `<div class="muted mono">${esc(sc.cnftsWhy)}</div>` : ''}</div>` : '';
       const domNote = sc.domainsPartial ? `<div class="note warn small">${t('domainsPartial')}</div>` : '';
-      if (!sc.items.length) return `<h3>${t('assets')} (0)</h3><p class="muted">${t('noTokens')}</p>${stk}${dom}${cn}${domNote}${cnNote}`;
+      if (!sc.items.length) return `<h3>${t('assets')} (0)</h3><p class="muted">${t('noTokens')}</p>${stk}${dom}${cn}${nc}${domNote}${cnNote}${ncNote}`;
       return `${toks.length ? `<h3>${t('assets')} (${toks.length})</h3><div class="items">${toks.map(itemRow).join('')}</div>` : ''}
-      ${nfts.length ? `<h3>${t('collectibles')} (${nfts.length})</h3><div class="items">${nfts.map(itemRow).join('')}</div><p class="small muted">${t('nftNote')}</p>` : ''}${stk}${dom}${cn}${domNote}${cnNote}`;
+      ${nfts.length ? `<h3>${t('collectibles')} (${nfts.length})</h3><div class="items">${nfts.map(itemRow).join('')}</div><p class="small muted">${t('nftNote')}</p>` : ''}${stk}${dom}${cn}${nc}${domNote}${cnNote}${ncNote}`;
     })()}
     <details class="addmint" ${sc.partial || !sc.items.length ? 'open' : ''}><summary>${t('addMintTitle')}</summary>
       <p class="small muted">${t('addMintBody')}</p>
@@ -427,7 +439,10 @@ function step1() {
       <button class="btn" data-act="addMint">${t('addMintBtn')}</button>
       <p class="small muted">${t('addDomainBody')}</p>
       <input id="domainName" placeholder="${t('addDomainPh')}" spellcheck="false" autocomplete="off" autocapitalize="off">
-      <button class="btn" data-act="addDomain">${t('addDomainBtn')}</button></details>
+      <button class="btn" data-act="addDomain">${t('addDomainBtn')}</button>
+      <p class="small muted">${t('nc.addBody')}</p>
+      <input id="nonceAddr" placeholder="${t('nc.addPh')}" spellcheck="false" autocomplete="off" autocapitalize="off">
+      <button class="btn" data-act="addNonce">${t('nc.addBtn')}</button></details>
     <label class="toggle"><input type="checkbox" data-act="closeToggle" ${S.closeAccounts ? 'checked' : ''}> ${t('closeOpt', { sol: sol(sc.rentInTokenAccounts) })}</label>`;
     const tab = S.tab || 'overview';
     res = `<div class="tabs" role="tablist">${['overview', 'details'].map(k => `<button class="tab ${tab === k ? 'on' : ''}" role="tab" aria-selected="${tab === k}" data-act="tab" data-tab="${k}">${t('tab.' + k)}</button>`).join('')}</div>
@@ -519,7 +534,7 @@ function step4() {
   ${S.skippedCnfts?.length && !sess ? `<div class="note warn small">${t('cn.skipped', { n: S.skippedCnfts.length })}</div>` : ''}
   ${meta.map((m, i) => `<div class="tx"><div class="txh"><b>${t('tx')} ${m.n}/${meta.length}</b>
      <span class="tag ${sims[i]?.ok ? 'ok' : 'bad'}">${sims[i]?.ok ? t('simOk', { cu: (sims[i].units || 0).toLocaleString() }) : t('simFail')}</span></div>
-     <ul>${m.items.map(it => `<li>${esc(it.label)} — ${it.cnft ? t('sm.cnft') : it.domain ? t('sm.domain') : it.stake ? t('sm.' + it.stake) : `${it.transfers ? t('act.move') : ''}${it.transfers && it.closes ? ' + ' : ''}${it.closes ? t('act.closeShort') : ''}`}</li>`).join('')}
+     <ul>${m.items.map(it => `<li>${esc(it.label)} — ${it.nonce ? t('sm.nonce' + (it.nonce === 'authorize' ? 'Authorize' : 'Withdraw')) : it.cnft ? t('sm.cnft') : it.domain ? t('sm.domain') : it.stake ? t('sm.' + it.stake) : `${it.transfers ? t('act.move') : ''}${it.transfers && it.closes ? ' + ' : ''}${it.closes ? t('act.closeShort') : ''}`}</li>`).join('')}
      ${m.fee && feeNow() ? `<li class="fee">${t('feeLine', { fee: feeText(feeNow()), to: short(feeNow().to) })}</li>` : ''}</ul>
      ${!sims[i]?.ok && sims[i]?.logs ? `${sims[i].logs.some(l => /Stake1111.*failed: custom program error: 0x10/.test(l)) ? `<div class="note warn small">${t('stakeEpochBusy')}</div>` : ''}<pre>${esc(sims[i].logs.slice(-8).join('\n'))}</pre>` : ''}</div>`).join('')}
   ${costs()}
@@ -596,6 +611,12 @@ document.addEventListener('click', (e) => {
   }
   if (a === 'cnftAll') { (S.scan?.cnfts || []).filter(x => x.canTransfer).forEach(x => S.select.add(x.address)); render(); }
   if (a === 'cnftNone') { (S.scan?.cnfts || []).forEach(x => S.select.delete(x.address)); render(); }
+  if (a === 'addNonce') {
+    const m = ($('#nonceAddr')?.value || '').trim();
+    if (!isValidAddress(m)) { S.error = t('err.badaddr'); return render(); }
+    S.extraNonces = [...new Set([...(S.extraNonces || []), m])]; S.domainsFor = S.compromised;
+    $('#addr').value = S.compromised; doScan();
+  }
   if (a === 'tab') { S.tab = el.dataset.tab; render(); }
   if (a === 'reload') { location.replace(`${location.pathname}?v=${Date.now()}`); }
   if (a === 'to2') { S.step = 2; saveSession(); render(); }
@@ -614,6 +635,7 @@ document.addEventListener('click', (e) => {
 });
 document.addEventListener('change', (e) => {
   const el = e.target;
+  if (el.dataset.nmode) { (S.nonceModes ||= {})[el.dataset.nmode] = el.value; S.plan = null; render(); }
   if (el.dataset.smode) { S.stakeModes[el.dataset.smode] = el.value; S.plan = null; render(); }
   if (el.dataset.sel) { el.checked ? S.select.add(el.dataset.sel) : S.select.delete(el.dataset.sel); render(); }
   if (el.dataset.act === 'closeToggle') { S.closeAccounts = el.checked; render(); }

@@ -8,6 +8,7 @@ import {
 } from '@solana/spl-token';
 import { scanDomains } from './domains.js';
 import { makeDas, scanCnfts } from './cnft.js';
+import { scanNonces } from './nonce.js';
 import { unpack as unpackTokenMetadata } from '@solana/spl-token-metadata';
 
 export const METADATA_PROGRAM_ID = new PublicKey('metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s');
@@ -104,10 +105,11 @@ export function classifyWallet(info) {
  * Scan a wallet. Returns { address, wallet, items, solRecoverable }
  * items: one per token account with a `status` and `actions` the builder can do.
  */
-export async function scanWallet(connection, address, { onProgress = () => {}, maxHistory = 200, extraMints = [], extraDomains = [], snsParent = undefined, das = null, dasUrls = null } = {}) {
+export async function scanWallet(connection, address, { onProgress = () => {}, maxHistory = 200, extraMints = [], extraDomains = [], snsParent = undefined, das = null, dasUrls = null, extraNonces = [] } = {}) {
   const owner = new PublicKey(address);
   const info = await connection.getAccountInfo(owner, 'confirmed');
   const wallet = classifyWallet(info);
+  if (wallet.kind === 'nonce') wallet.nonceRecoverable = wallet.nonceAuthority === owner.toBase58(); // our key is still the nonce authority: SOL can be withdrawn
   const solDirectlyRecoverable = wallet.kind === 'normal'; // only then can the owner key move SOL
 
   const tokenAccounts = [];
@@ -252,10 +254,11 @@ export async function scanWallet(connection, address, { onProgress = () => {}, m
   let cnfts = [], cnftsUnavailable = false, cnftsTruncated = false, cnftsWhy = '';
   const dasClient = das || (dasUrls?.length ? makeDas(dasUrls) : null);
   if (dasClient) { const r = await scanCnfts(dasClient, owner.toBase58()); ({ cnfts, unavailable: cnftsUnavailable, truncated: cnftsTruncated, why: cnftsWhy } = r); }
+  const { nonces, unavailable: noncesUnavailable } = await scanNonces(connection, owner, { selfInfo: info, extra: extraNonces });
   const nowSec = Math.floor(Date.now() / 1000);
   const stakes = stakeList.map(({ pubkey, account }) => parseStakeAccount(pubkey, account, owner, epochInfo.epoch ?? 0, nowSec)).filter(Boolean)
     .sort((a, b) => (b.lamports > a.lamports ? 1 : -1));
-  return { address: owner.toBase58(), wallet, solDirectlyRecoverable, items, rentInTokenAccounts, partial, stakes, stakePartial, domains, domainsPartial, cnfts, cnftsUnavailable, cnftsTruncated, cnftsWhy, scannedAt: Date.now(), partialWhy, extraMints, extraDomains };
+  return { address: owner.toBase58(), wallet, solDirectlyRecoverable, items, rentInTokenAccounts, partial, stakes, stakePartial, domains, domainsPartial, cnfts, cnftsUnavailable, cnftsTruncated, cnftsWhy, nonces, noncesUnavailable, scannedAt: Date.now(), partialWhy, extraMints, extraDomains };
 }
 
 function unpackTokenMetadataSafe(mint) {

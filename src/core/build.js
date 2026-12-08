@@ -7,6 +7,7 @@ import {
 } from '@solana/web3.js';
 import { buildDomainGroups } from './domains.js';
 import { buildCnftGroups } from './cnft.js';
+import { buildNonceGroups } from './nonce.js';
 import {
   createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync,
   createTransferCheckedInstruction, createCloseAccountInstruction,
@@ -47,7 +48,7 @@ export function createPnftTransferInstruction({ token, owner, destToken, destOwn
  * Create the per-token instruction groups.
  * opts: { scan, receiver, feePayer, closeAccounts (bool), select (Set of token-account addresses | null) }
  */
-export async function buildGroups(connection, { scan, receiver, feePayer, closeAccounts = true, select = null, stakeModes = {}, das = null }) {
+export async function buildGroups(connection, { scan, receiver, feePayer, closeAccounts = true, select = null, stakeModes = {}, nonceModes = {}, das = null }) {
   const owner = pk(scan.address), recv = pk(receiver), payer = pk(feePayer);
   const chosen = scan.items.filter(i => (select ? select.has(i.address) : true) && (i.canTransfer || (closeAccounts && i.canClose)));
   const atas = chosen.map(i => getAssociatedTokenAddressSync(pk(i.mint), recv, true, pk(i.programId)));
@@ -82,6 +83,7 @@ export async function buildGroups(connection, { scan, receiver, feePayer, closeA
   }
   groups.push(...buildStakeGroups({ scan, receiver: recv, owner, select, stakeModes }));
   groups.push(...buildDomainGroups({ scan, receiver: recv, owner, select }));
+  groups.push(...buildNonceGroups({ scan, receiver: recv, owner, select, nonceModes }));
   // compressed NFTs: each needs a Merkle proof; a transaction too large for its proof (deep tree without canopy) is skipped and reported
   const skipped = [];
   for (const g of await buildCnftGroups(connection, { scan, receiver: recv.toBase58(), owner: owner.toBase58(), payer: payer.toBase58(), select, das })) {
