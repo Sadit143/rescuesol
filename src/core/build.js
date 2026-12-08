@@ -1,0 +1,256 @@
+// Transaction builder for RescueSOL.
+// The SAFE wallet is always the fee payer (and pays ATA rent + optional service fee).
+// The COMPROMISED wallet only signs as the token-account authority.
+import {
+  PublicKey, SystemProgram, ComputeBudgetProgram, TransactionMessage, VersionedTransaction,
+  NONCE_ACCOUNT_LENGTH, NonceAccount, Keypair,
+} from '@solana/web3.js';
+import {
+  createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync,
+  createTransferCheckedInstruction, createCloseAccountInstruction,
+  createTransferCheckedWithTransferHookInstruction,
+} from '@solana/spl-token';
+import { ed25519 } from '@noble/curves/ed25519';
+
+export const MAX_TX_BYTES = 1232;
+export const MAX_CU = 1_400_000;
+const DUMMY_BLOCKHASH = '11111111111111111111111111111111';
+
+const pk = (s) => (s instanceof PublicKey ? s : new PublicKey(s));
+
+/**
+ * Create the per-token instruction groups.
+ * opts: { scan, receiver, feePayer, closeAccounts (bool), select (Set of token-account addresses | null) }
+ */
+export async function buildGroups(connection, { scan, receiver, feePayer, closeAccounts = true, select = null }) {
+  const owner = pk(scan.address), recv = pk(receiver), payer = pk(feePayer);
+  const chosen = scan.items.filter(i => (select ? select.has(i.address) : true) && (i.canTransfer || (closeAccounts && i.canClose)));
+  const atas = chosen.map(i => getAssociatedTokenAddressSync(pk(i.mint), recv, true, pk(i.programId)));
+  const ataInfos = atas.length ? await connection.getMultipleAccountsInfo(atas, 'confirmed') : [];
+  const rentCache = new Map();
+  const rentFor = async (len) => { if (!rentCache.has(len)) rentCache.set(len, await connection.getMinimumBalanceForRentExemption(len)); return rentCache.get(len); };
+
+  const groups = [];
+  for (let k = 0; k < chosen.length; k++) {
+    const it = chosen[k];
+    const programId = pk(it.programId), mint = pk(it.mint), source = pk(it.address), ata = atas[k];
+    const ixs = [];
+    let ataRent = 0;
+    const transfers = it.canTransfer;
+    if (transfers) {
+      if (!ataInfos[k]) ataRent = await rentFor(it.accountLenForReceiver);
+      ixs.push(createAssociatedTokenAccountIdempotentInstruction(payer, ata, recv, mint, programId));
+      if (it.hasHook) {
+        ixs.push(await createTransferCheckedWithTransferHookInstruction(connection, source, mint, ata, owner, BigInt(it.amount), it.decimals, [], 'confirmed', programId));
+      } else {
+        ixs.push(createTransferCheckedInstruction(source, mint, ata, owner, BigInt(it.amount), it.decimals, [], programId));
+      }
+    }
+    const closes = closeAccounts && it.canClose;
+    if (closes) ixs.push(createCloseAccountInstruction(source, recv, owner, [], programId));
+    if (!ixs.length) continue;
+    groups.push({ item: it, ixs, transfers, closes, ataExists: !!ataInfos[k], ataRent, rentBack: closes ? it.lamports : 0, receiverAta: ata.toBase58() });
+  }
+  return groups;
+}
+
+function headerIxs({ nonce, cuLimit, cuPrice, fee, feePayer }) {
+  const ixs = [];
+  if (nonce) ixs.push(SystemProgram.nonceAdvance({ noncePubkey: pk(nonce.pubkey), authorizedPubkey: pk(nonce.authority) }));
+  ixs.push(ComputeBudgetProgram.setComputeUnitLimit({ units: cuLimit }));
+  if (cuPrice > 0) ixs.push(ComputeBudgetProgram.setComputeUnitPrice({ microLamports: cuPrice }));
+  if (fee) ixs.push(SystemProgram.transfer({ fromPubkey: pk(feePayer), toPubkey: pk(fee.to), lamports: fee.lamports }));
+  return ixs;
+}
+
+export function compileTx({ feePayer, blockhash, instructions }) {
+  const msg = new TransactionMessage({ payerKey: pk(feePayer), recentBlockhash: blockhash, instructions }).compileToV0Message();
+  return new VersionedTransaction(msg);
+}
+
+export function txSize(vtx) { return vtx.serialize().length; }
+
+/**
+ * Greedy packing of groups into transactions that fit the 1232-byte limit.
+ * Returns an array of batches: [{ groupIdx: [..], fee: bool }]. The service fee goes into batch 0.
+ */
+export function packBatches({ groups, feePayer, authority, fee, useNonce }) {
+  const fakeNonce = useNonce ? { pubkey: Keypair.generate().publicKey, authority: feePayer } : null;
+  const batches = [];
+  let cur = [];
+  const fits = (idxs, withFee) => {
+    const ixs = [...headerIxs({ nonce: fakeNonce, cuLimit: MAX_CU, cuPrice: 1, fee: withFee ? fee : null, feePayer }), ...idxs.flatMap(i => groups[i].ixs)];
+    try { return txSize(compileTx({ feePayer, blockhash: DUMMY_BLOCKHASH, instructions: ixs })) <= MAX_TX_BYTES; } catch { return false; }
+  };
+  for (let i = 0; i < groups.length; i++) {
+    const withFee = batches.length === 0 && !!fee;
+    if (fits([...cur, i], withFee)) { cur.push(i); continue; }
+    if (cur.length === 0) throw new Error(`Token ${groups[i].item.mint} needs too many accounts for one transaction`);
+    batches.push({ groupIdx: cur, fee: withFee });
+    cur = [i];
+    if (!fits(cur, false)) throw new Error(`Token ${groups[i].item.mint} needs too many accounts for one transaction`);
+  }
+  if (cur.length || (batches.length === 0 && fee)) batches.push({ groupIdx: cur, fee: batches.length === 0 && !!fee });
+  return batches;
+}
+
+export function batchInstructions({ batch, groups, feePayer, fee, nonce, cuLimit, cuPrice }) {
+  return [...headerIxs({ nonce, cuLimit, cuPrice, fee: batch.fee ? fee : null, feePayer }), ...batch.groupIdx.flatMap(i => groups[i].ixs)];
+}
+
+/** Simulate without signatures. replace=true swaps in a fresh blockhash (only for non-nonce txs). */
+export async function simulate(connection, vtx, { replace = true } = {}) {
+  const r = await connection.simulateTransaction(vtx, { sigVerify: false, replaceRecentBlockhash: replace, commitment: 'confirmed' });
+  return { ok: !r.value.err, err: r.value.err, logs: r.value.logs || [], units: r.value.unitsConsumed || 0 };
+}
+
+export async function suggestPriorityFee(connection, accounts = []) {
+  try {
+    const fees = await connection.getRecentPrioritizationFees({ lockedWritableAccounts: accounts.slice(0, 128).map(pk) });
+    const vals = fees.map(f => f.prioritizationFee).filter(v => v > 0).sort((a, b) => a - b);
+    const p75 = vals.length ? vals[Math.floor(vals.length * 0.75)] : 0;
+    return Math.min(Math.max(p75, 20_000), 1_000_000);
+  } catch { return 50_000; }
+}
+
+/**
+ * Full plan: groups -> batches -> simulate each with MAX_CU, then tighten compute limit.
+ * Returns { batches: [{ instructions, cuLimit, sim }], totals }
+ */
+export async function planTransactions(connection, { groups, feePayer, authority, fee, useNonce, cuPrice }) {
+  const batches = packBatches({ groups, feePayer, authority, fee, useNonce });
+  const { blockhash } = await connection.getLatestBlockhash('confirmed');
+  const out = [];
+  for (const b of batches) {
+    const ixs = batchInstructions({ batch: b, groups, feePayer, fee, nonce: null, cuLimit: MAX_CU, cuPrice });
+    const sim = await simulate(connection, compileTx({ feePayer, blockhash, instructions: ixs }));
+    // nonceAdvance costs ~150-300 CU; add generous headroom
+    const cuLimit = sim.ok ? Math.min(MAX_CU, Math.ceil(sim.units * 1.25) + 3_000 + (useNonce ? 1_000 : 0)) : MAX_CU;
+    out.push({ ...b, cuLimit, sim });
+  }
+  const signatures = 2;
+  const baseFees = out.length * 5000 * signatures;
+  const priority = out.reduce((s, b) => s + Math.ceil((b.cuLimit * cuPrice) / 1e6), 0);
+  const ataRent = groups.reduce((s, g) => s + (g.transfers && !g.ataExists ? g.ataRent : 0), 0);
+  const rentBack = groups.reduce((s, g) => s + g.rentBack, 0);
+  const serviceFee = fee ? fee.lamports : 0;
+  return { batches: out, totals: { baseFees, priority, ataRent, rentBack, serviceFee, txCount: out.length } };
+}
+
+export function finalTx({ batch, groups, feePayer, fee, nonce, blockhash, cuPrice }) {
+  const instructions = batchInstructions({ batch, groups, feePayer, fee, nonce, cuLimit: batch.cuLimit, cuPrice });
+  return compileTx({ feePayer, blockhash: nonce ? nonce.value : blockhash, instructions });
+}
+
+// ---------- durable nonce helpers (long signing window, e.g. mobile account switching) ----------
+
+export async function nonceRent(connection) { return connection.getMinimumBalanceForRentExemption(NONCE_ACCOUNT_LENGTH); }
+
+/** Returns { vtx, nonceKeypairs }. Ephemeral nonce keypairs only sign account creation; authority = feePayer. */
+export function buildNonceSetupTx({ feePayer, count, rent, blockhash, cuPrice = 0 }) {
+  const nonceKeypairs = Array.from({ length: count }, () => Keypair.generate());
+  const ixs = [ComputeBudgetProgram.setComputeUnitLimit({ units: 10_000 * count + 5_000 })];
+  if (cuPrice) ixs.push(ComputeBudgetProgram.setComputeUnitPrice({ microLamports: cuPrice }));
+  for (const kp of nonceKeypairs) {
+    ixs.push(SystemProgram.createAccount({ fromPubkey: pk(feePayer), newAccountPubkey: kp.publicKey, lamports: rent, space: NONCE_ACCOUNT_LENGTH, programId: SystemProgram.programId }));
+    ixs.push(SystemProgram.nonceInitialize({ noncePubkey: kp.publicKey, authorizedPubkey: pk(feePayer) }));
+  }
+  const vtx = compileTx({ feePayer, blockhash, instructions: ixs });
+  vtx.sign(nonceKeypairs);
+  return { vtx, nonceKeypairs };
+}
+
+export async function fetchNonces(connection, pubkeys) {
+  const infos = await connection.getMultipleAccountsInfo(pubkeys.map(pk), 'confirmed');
+  return infos.map((info, i) => {
+    if (!info) throw new Error(`Nonce account ${pubkeys[i]} not found`);
+    const n = NonceAccount.fromAccountData(info.data);
+    return { pubkey: pk(pubkeys[i]).toBase58(), authority: n.authorizedPubkey.toBase58(), value: n.nonce, lamports: info.lamports };
+  });
+}
+
+export function buildNonceCleanupTx({ feePayer, nonces, blockhash }) {
+  const ixs = nonces.map(n => SystemProgram.nonceWithdraw({ noncePubkey: pk(n.pubkey), authorizedPubkey: pk(feePayer), toPubkey: pk(feePayer), lamports: n.lamports }));
+  return compileTx({ feePayer, blockhash, instructions: ixs });
+}
+
+// ---------- signatures ----------
+
+export function signerIndex(vtx, pubkey) {
+  const keys = vtx.message.staticAccountKeys;
+  const n = vtx.message.header.numRequiredSignatures;
+  for (let i = 0; i < n; i++) if (keys[i].equals(pk(pubkey))) return i;
+  return -1;
+}
+export function hasSigned(vtx, pubkey) {
+  const i = signerIndex(vtx, pubkey);
+  return i >= 0 && vtx.signatures[i].some(b => b !== 0);
+}
+export function requiredSigners(vtx) {
+  return vtx.message.staticAccountKeys.slice(0, vtx.message.header.numRequiredSignatures).map(k => k.toBase58());
+}
+export function missingSigners(vtx) { return requiredSigners(vtx).filter(k => !hasSigned(vtx, k)); }
+
+/**
+ * Take the signature for `pubkey` from a wallet-returned transaction and put it into `target`.
+ * Refuses if the wallet changed the message (any change would invalidate the other signer).
+ */
+export function mergeSignature(target, returned, pubkey) {
+  const ret = returned instanceof VersionedTransaction ? returned : VersionedTransaction.deserialize(returned instanceof Uint8Array ? returned : returned.serialize());
+  const a = target.message.serialize(), b = ret.message.serialize();
+  if (a.length !== b.length || a.some((v, i) => v !== b[i])) throw new Error('The wallet modified the transaction while signing. Refusing to continue: the other signature would become invalid.');
+  const i = signerIndex(ret, pubkey);
+  if (i < 0) throw new Error('This wallet is not a signer of the transaction');
+  const sig = ret.signatures[i];
+  if (!ed25519.verify(sig, a, pk(pubkey).toBytes())) throw new Error('Wallet returned an invalid signature');
+  target.addSignature(pk(pubkey), sig);
+  return target;
+}
+
+export function signatureOf(vtx) {
+  return encodeBase58(vtx.signatures[0]);
+}
+
+// tiny base58 (avoid extra deps)
+const ALPH = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+export function encodeBase58(bytes) {
+  let n = 0n; for (const b of bytes) n = n * 256n + BigInt(b);
+  let s = ''; while (n > 0n) { s = ALPH[Number(n % 58n)] + s; n /= 58n; }
+  for (const b of bytes) { if (b === 0) s = '1' + s; else break; }
+  return s;
+}
+
+// ---------- sending ----------
+
+/** Send a fully-signed tx, rebroadcast until confirmed / expired. */
+export async function sendWithRetries(connection, vtx, { lastValidBlockHeight = null, timeoutMs = 90_000, onStatus = () => {} } = {}) {
+  const raw = vtx.serialize();
+  const sig = signatureOf(vtx);
+  const start = Date.now();
+  let preflightDone = false;
+  while (Date.now() - start < timeoutMs) {
+    try {
+      await connection.sendRawTransaction(raw, { skipPreflight: preflightDone, maxRetries: 0, preflightCommitment: 'confirmed' });
+      preflightDone = true;
+    } catch (e) {
+      const msg = String(e?.message || e);
+      if (/already been processed/i.test(msg)) preflightDone = true;
+      else if (!preflightDone) throw Object.assign(new Error(msg), { logs: e?.logs });
+    }
+    onStatus('sent', sig);
+    for (let k = 0; k < 4; k++) {
+      await new Promise(r => setTimeout(r, 1000));
+      const st = (await connection.getSignatureStatuses([sig], { searchTransactionHistory: false })).value[0];
+      if (st?.err) throw Object.assign(new Error('Transaction failed on-chain: ' + JSON.stringify(st.err)), { signature: sig });
+      if (st && (st.confirmationStatus === 'confirmed' || st.confirmationStatus === 'finalized')) { onStatus('confirmed', sig); return sig; }
+    }
+    if (lastValidBlockHeight) {
+      const h = await connection.getBlockHeight('confirmed');
+      if (h > lastValidBlockHeight) throw Object.assign(new Error('Blockhash expired before confirmation'), { signature: sig, expired: true });
+    }
+  }
+  throw Object.assign(new Error('Timed out waiting for confirmation'), { signature: sig });
+}
+
+export function serializeTx(vtx) { return Buffer.from(vtx.serialize()).toString('base64'); }
+export function deserializeTx(b64) { return VersionedTransaction.deserialize(Buffer.from(b64, 'base64')); }

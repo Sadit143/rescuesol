@@ -1,0 +1,418 @@
+import './polyfill.js';
+import './style.css';
+import { Connection, PublicKey } from '@solana/web3.js';
+import { FEE_ADDRESS, FEE_LAMPORTS, DEFAULT_RPC, EXPLORER_TX, EXPLORER_ACCOUNT, REPO_URL } from './config.js';
+import { scanWallet, isValidAddress, isOnCurve, sol } from './core/scan.js';
+import * as B from './core/build.js';
+import * as W from './wallets.js';
+import { t, setLang, getLang } from './i18n.js';
+
+// ---------------------------------------------------------------- state
+const FEE = (() => { try { return FEE_ADDRESS && FEE_LAMPORTS > 0 ? { to: new PublicKey(FEE_ADDRESS).toBase58(), lamports: FEE_LAMPORTS } : null; } catch { return null; } })();
+const SKEY = 'rescuesol.session.v1';
+const S = {
+  step: 1, rpc: localStorage.getItem('rescuesol.rpc') || DEFAULT_RPC, conn: null,
+  compromised: '', scan: null, select: new Set(), closeAccounts: true, receiver: '',
+  feePayer: null, feeWallet: null, useNonce: true, plan: null, groups: null, cuPrice: 0,
+  keys: {}, busy: '', error: '', notice: '', feeAck: !FEE,
+  session: null, // { txs:[b64], meta:[], nonces:[], useNonce, lastValid, results:[], setupSig, cleanupSig, sent:[] }
+};
+S.conn = new Connection(S.rpc, 'confirmed');
+const $ = (sel) => document.querySelector(sel);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const short = (a) => a ? `${a.slice(0, 4)}…${a.slice(-4)}` : '';
+const cluster = () => /devnet/.test(S.rpc) ? '?cluster=devnet' : /testnet/.test(S.rpc) ? '?cluster=testnet' : /127\.0\.0\.1|localhost/.test(S.rpc) ? `?cluster=custom&customUrl=${encodeURIComponent(S.rpc)}` : '';
+const txLink = (sig) => `${EXPLORER_TX}${sig}${cluster()}`;
+const accLink = (a) => `${EXPLORER_ACCOUNT}${a}${cluster()}`;
+
+function saveSession() {
+  const s = { compromised: S.compromised, receiver: S.receiver, feePayer: S.feePayer, feeWallet: S.feeWallet, useNonce: S.useNonce, closeAccounts: S.closeAccounts, step: S.step, session: S.session, rpc: S.rpc };
+  try { sessionStorage.setItem(SKEY, JSON.stringify(s)); } catch {}
+}
+function loadSession() {
+  try {
+    const s = JSON.parse(sessionStorage.getItem(SKEY) || 'null'); if (!s) return;
+    Object.assign(S, { compromised: s.compromised || '', receiver: s.receiver || '', feePayer: s.feePayer || null, feeWallet: s.feeWallet || null, useNonce: s.useNonce ?? true, closeAccounts: s.closeAccounts ?? true, session: s.session || null });
+    if (S.session?.txs?.length) S.step = S.session.results?.length === S.session.txs.length ? 5 : 4;
+  } catch {}
+}
+function resetAll() { sessionStorage.removeItem(SKEY); location.reload(); }
+
+// ---------------------------------------------------------------- helpers
+async function run(label, fn) {
+  S.busy = label; S.error = ''; render();
+  try { await fn(); } catch (e) { console.error(e); S.error = humanError(e); }
+  S.busy = ''; render();
+}
+function humanError(e) {
+  const m = String(e?.message || e);
+  if (/429|Too many requests/i.test(m)) return t('err.ratelimit');
+  if (/User rejected|rejected the request|declined/i.test(m)) return t('err.rejected');
+  if (/Failed to fetch|NetworkError/i.test(m)) return t('err.network');
+  return m + (e?.logs ? '\n' + e.logs.slice(-6).join('\n') : '');
+}
+const walletFor = (pk) => Object.entries(S.keys).find(([, k]) => k === pk)?.[0] || null;
+
+// ---------------------------------------------------------------- actions
+async function doScan() {
+  const addr = $('#addr').value.trim();
+  if (!isValidAddress(addr)) { S.error = t('err.badaddr'); return render(); }
+  await run(t('busy.scan'), async () => {
+    S.compromised = addr; S.scan = await scanWallet(S.conn, addr);
+    S.select = new Set(S.scan.items.filter(i => i.canTransfer || i.canClose).map(i => i.address));
+    S.plan = null; S.session = null; saveSession();
+  });
+}
+
+async function connectWallet(id, role) {
+  await run(t('busy.connect'), async () => {
+    const pk = await W.connect(id); S.keys[id] = pk;
+    if (role === 'fee') {
+      if (pk === S.compromised) { S.error = t('err.feeIsCompromised'); return; }
+      if (S.session?.txs?.length && S.feePayer && S.feePayer !== pk) { S.error = t('err.feePayerLocked', { pk: short(S.feePayer) }); return; }
+      S.feePayer = pk; S.feeWallet = id; S.plan = null; await refreshFeeBalance(); saveSession();
+    }
+    if (role === 'auth' && pk !== S.compromised) S.error = t('err.notCompromised', { pk: short(pk), want: short(S.compromised) });
+  });
+}
+
+async function refreshFeeBalance() { if (S.feePayer) S.feeBalance = await S.conn.getBalance(new PublicKey(S.feePayer)); }
+
+async function buildPlan() {
+  await run(t('busy.build'), async () => {
+    if (!S.scan || S.scan.address !== S.compromised) S.scan = await scanWallet(S.conn, S.compromised);
+    const select = new Set([...S.select]);
+    S.groups = await B.buildGroups(S.conn, { scan: S.scan, receiver: S.receiver, feePayer: S.feePayer, closeAccounts: S.closeAccounts, select });
+    if (!S.groups.length) throw new Error(t('err.nothing'));
+    S.cuPrice = await B.suggestPriorityFee(S.conn, S.groups.map(g => g.item.address));
+    S.plan = await B.planTransactions(S.conn, { groups: S.groups, feePayer: S.feePayer, authority: S.compromised, fee: FEE, useNonce: S.useNonce, cuPrice: S.cuPrice });
+    S.nonceRent = S.useNonce ? await B.nonceRent(S.conn) : 0;
+    await refreshFeeBalance();
+    S.session = null; S.step = 4; saveSession();
+  });
+}
+
+function txMeta() {
+  return S.plan.batches.map((b, i) => ({
+    items: b.groupIdx.map(gi => { const g = S.groups[gi]; return { label: itemLabel(g.item), transfers: g.transfers, closes: g.closes }; }),
+    fee: b.fee, units: b.sim.units, cuLimit: b.cuLimit, n: i + 1,
+  }));
+}
+
+/** Creates the final (unsigned) transactions. In nonce mode the safe wallet first signs+sends the nonce setup tx. */
+async function prepareFinal() {
+  const feePayer = S.feePayer;
+  let nonces = null, blockhash = null, lastValid = null, setupSig = null;
+  if (S.useNonce) {
+    const id = walletFor(feePayer); if (!id) throw new Error(t('err.needFeeWallet', { pk: short(feePayer) }));
+    const rent = await B.nonceRent(S.conn);
+    const bh = await S.conn.getLatestBlockhash('confirmed');
+    const { vtx, nonceKeypairs } = B.buildNonceSetupTx({ feePayer, count: S.plan.batches.length, rent, blockhash: bh.blockhash, cuPrice: S.cuPrice });
+    const sim = await B.simulate(S.conn, vtx, { replace: false });
+    if (!sim.ok) throw Object.assign(new Error(t('err.simFail') + ' ' + JSON.stringify(sim.err)), { logs: sim.logs });
+    const [ret] = await W.signAll(id, [vtx]);
+    B.mergeSignature(vtx, ret, feePayer);
+    setupSig = await B.sendWithRetries(S.conn, vtx, { lastValidBlockHeight: bh.lastValidBlockHeight });
+    for (let k = 0; k < 10; k++) { try { nonces = await B.fetchNonces(S.conn, nonceKeypairs.map(x => x.publicKey)); break; } catch { await new Promise(r => setTimeout(r, 1000)); } }
+    if (!nonces) throw new Error('Nonce accounts not visible yet, try again');
+  } else {
+    const bh = await S.conn.getLatestBlockhash('confirmed'); blockhash = bh.blockhash; lastValid = bh.lastValidBlockHeight;
+  }
+  const txs = S.plan.batches.map((batch, i) => B.finalTx({ batch, groups: S.groups, feePayer, fee: FEE, nonce: nonces?.[i] || null, blockhash, cuPrice: S.cuPrice }));
+  const sims = [];
+  for (const tx of txs) {
+    const r = await B.simulate(S.conn, tx, { replace: !S.useNonce });
+    sims.push({ ok: r.ok, units: r.units, err: r.err });
+    if (!r.ok) throw Object.assign(new Error(t('err.simFail') + ' ' + JSON.stringify(r.err)), { logs: r.logs });
+  }
+  S.session = { txs: txs.map(B.serializeTx), meta: txMeta(), sims, nonces, useNonce: S.useNonce, lastValid, setupSig, results: [], createdAt: Date.now(), feePayer, authority: S.compromised, receiver: S.receiver };
+  saveSession();
+}
+
+async function signAs(role) {
+  await run(t('busy.sign'), async () => {
+    if (!S.session) await prepareFinal();
+    const pk = role === 'fee' ? S.session.feePayer : S.session.authority;
+    const id = walletFor(pk);
+    if (!id) throw new Error(role === 'fee' ? t('err.needFeeWallet', { pk: short(pk) }) : t('err.needAuthWallet', { pk: short(pk) }));
+    const txs = S.session.txs.map(B.deserializeTx);
+    const todo = txs.filter(tx => !B.hasSigned(tx, pk));
+    if (todo.length) {
+      const returned = await W.signAll(id, todo);
+      todo.forEach((tx, i) => B.mergeSignature(tx, returned[i], pk));
+    }
+    S.session.txs = txs.map(B.serializeTx); saveSession();
+    if (txs.every(tx => B.missingSigners(tx).length === 0)) await sendAll();
+  });
+}
+
+async function sendAll() {
+  const txs = S.session.txs.map(B.deserializeTx);
+  for (let i = S.session.results.length; i < txs.length; i++) {
+    S.busy = t('busy.send', { n: i + 1, total: txs.length }); render();
+    try {
+      const sig = await B.sendWithRetries(S.conn, txs[i], { lastValidBlockHeight: S.session.useNonce ? null : S.session.lastValid, timeoutMs: 120_000 });
+      S.session.results.push({ ok: true, sig });
+    } catch (e) {
+      if (e.expired) { S.session = null; saveSession(); throw new Error(t('err.expired')); }
+      S.session.results.push({ ok: false, sig: e.signature || null, err: humanError(e) });
+    }
+    saveSession();
+  }
+  S.step = 5; saveSession();
+  refreshFeeBalance().catch(() => {});
+}
+
+async function cleanupNonces() {
+  await run(t('busy.refund'), async () => {
+    const id = walletFor(S.session.feePayer); if (!id) throw new Error(t('err.needFeeWallet', { pk: short(S.session.feePayer) }));
+    const fresh = await B.fetchNonces(S.conn, S.session.nonces.map(n => n.pubkey));
+    const bh = await S.conn.getLatestBlockhash('confirmed');
+    const tx = B.buildNonceCleanupTx({ feePayer: S.session.feePayer, nonces: fresh, blockhash: bh.blockhash });
+    const [ret] = await W.signAll(id, [tx]); B.mergeSignature(tx, ret, S.session.feePayer);
+    S.session.cleanupSig = await B.sendWithRetries(S.conn, tx, { lastValidBlockHeight: bh.lastValidBlockHeight });
+    saveSession();
+  });
+}
+
+// ---------------------------------------------------------------- rendering
+function itemLabel(i) { return i.isNft ? `${i.name !== 'NFT' ? i.name : 'NFT'} ${short(i.mint)}` : `${i.uiAmount} ${i.symbol || short(i.mint)}`; }
+
+function header() {
+  return `<header class="top">
+    <a class="brand" href="./" aria-label="RescueSOL home"><img src="${import.meta.env.BASE_URL}logo.svg" alt="" width="34" height="34"><span>Rescue<b>SOL</b></span></a>
+    <div class="top-actions">
+      <button class="chip" data-act="lang">${getLang() === 'en' ? 'বাংলা' : 'English'}</button>
+      <button class="chip" data-act="settings" aria-label="Settings">⚙︎ RPC</button>
+    </div></header>
+    <div class="shield"><strong>🔒 ${t('shield.title')}</strong> ${t('shield.body')}</div>`;
+}
+
+function stepper() {
+  const steps = [t('step.scan'), t('step.receiver'), t('step.funding'), t('step.approve'), t('step.result')];
+  return `<ol class="stepper">${steps.map((s, i) => `<li class="${i + 1 === S.step ? 'on' : i + 1 < S.step ? 'done' : ''}"><span>${i + 1 < S.step ? '✓' : i + 1}</span>${s}</li>`).join('')}</ol>`;
+}
+
+function settings() {
+  if (!S.showSettings) return '';
+  return `<div class="card settings"><h3>${t('rpc.title')}</h3><p class="muted">${t('rpc.body')}</p>
+  <input id="rpc" value="${esc(S.rpc)}" spellcheck="false" autocomplete="off"><div class="row"><button class="btn" data-act="saveRpc">${t('save')}</button><button class="btn ghost" data-act="defRpc">${t('rpc.default')}</button></div></div>`;
+}
+
+function walletBadge(w) {
+  const map = {
+    normal: ['ok', t('w.normal'), t('w.normal.d')],
+    reassigned: ['bad', t('w.reassigned'), t('w.reassigned.d', { owner: w.owner })],
+    nonce: ['bad', t('w.nonce'), t('w.nonce.d', { auth: w.nonceAuthority || '?' })],
+    'system-data': ['bad', t('w.sysdata'), t('w.sysdata.d')],
+    empty: ['muted', t('w.empty'), t('w.empty.d')],
+  };
+  const [cls, title, desc] = map[w.kind];
+  return `<div class="status ${cls}"><div><b>${title}</b><p>${esc(desc)}</p>
+  <dl><dt>${t('owner')}</dt><dd class="mono">${esc(w.owner)}</dd><dt>SOL</dt><dd>${sol(w.lamports)} SOL ${w.kind === 'normal' ? '' : `<span class="tag bad">${t('notRecoverable')}</span>`}</dd></dl></div></div>`;
+}
+
+function itemRow(i) {
+  const movable = i.canTransfer || i.canClose;
+  const tags = [];
+  if (i.isNft) tags.push(`<span class="tag">NFT</span>`);
+  if (i.is2022) tags.push(`<span class="tag">Token-2022</span>`);
+  if (i.isNative) tags.push(`<span class="tag">wSOL → SOL</span>`);
+  if (i.blockers.includes('frozen')) tags.push(`<span class="tag bad">${t('tag.frozen')}</span>`);
+  if (i.blockers.includes('non-transferable')) tags.push(`<span class="tag bad">${t('tag.nontransferable')}</span>`);
+  if (i.warnings.includes('delegate')) tags.push(`<span class="tag warn" title="${esc(i.delegate)}">${t('tag.delegate')}</span>`);
+  if (i.warnings.includes('permanent-delegate')) tags.push(`<span class="tag warn">${t('tag.permdelegate')}</span>`);
+  if (i.warnings.includes('transfer-fee')) tags.push(`<span class="tag warn">${t('tag.fee', { pct: (i.feeBps / 100).toFixed(2) })}</span>`);
+  if (i.warnings.includes('transfer-hook')) tags.push(`<span class="tag">Transfer hook</span>`);
+  if (i.warnings.includes('close-authority')) tags.push(`<span class="tag warn">${t('tag.closeauth')}</span>`);
+  const what = i.canTransfer ? (i.canClose && S.closeAccounts ? t('act.moveClose') : t('act.move')) : i.canClose ? (i.isNative ? t('act.unwrap') : t('act.close')) : t('act.none');
+  return `<label class="item ${movable ? '' : 'disabled'}">
+    <input type="checkbox" data-sel="${esc(i.address)}" ${movable ? '' : 'disabled'} ${S.select.has(i.address) && movable ? 'checked' : ''}>
+    <div class="grow"><div class="iname">${esc(i.isNft ? i.name : (i.symbol || i.name))} <span class="muted mono">${short(i.mint)}</span></div>
+    <div class="tags">${tags.join('')}</div><div class="muted small">${esc(what)}</div></div>
+    <div class="amt">${i.isNft ? '1' : esc(i.uiAmount)}</div></label>`;
+}
+
+function step1() {
+  const sc = S.scan;
+  let res = '';
+  if (sc) {
+    const movable = sc.items.filter(i => i.canTransfer || i.canClose);
+    res = `${walletBadge(sc.wallet)}
+    ${sc.wallet.kind !== 'normal' && sc.wallet.lamports > 0 ? `<div class="note warn">${t('solLost', { sol: sol(sc.wallet.lamports) })}</div>` : ''}
+    ${sc.wallet.kind === 'normal' ? `<div class="note">${t('normalHint')}</div>` : ''}
+    <h3>${t('assets')} (${sc.items.length})</h3>
+    ${sc.items.length ? `<div class="items">${sc.items.map(itemRow).join('')}</div>` : `<p class="muted">${t('noTokens')}</p>`}
+    <label class="toggle"><input type="checkbox" data-act="closeToggle" ${S.closeAccounts ? 'checked' : ''}> ${t('closeOpt', { sol: sol(sc.rentInTokenAccounts) })}</label>
+    <button class="btn primary" data-act="to2" ${movable.length && S.select.size ? '' : 'disabled'}>${t('continue')}</button>`;
+  }
+  return `<section class="card"><h2>${t('s1.title')}</h2><p class="muted">${t('s1.body')}</p>
+    <input id="addr" placeholder="${t('s1.ph')}" value="${esc(S.addrDraft ?? S.compromised)}" spellcheck="false" autocomplete="off" autocapitalize="off">
+    <button class="btn primary" data-act="scan">${t('scan')}</button>${res}</section>`;
+}
+
+function receiverChecks(r) {
+  if (!r) return '';
+  if (!isValidAddress(r)) return `<div class="note bad">${t('err.badaddr')}</div>`;
+  if (r === S.compromised) return `<div class="note bad">${t('err.recvSame')}</div>`;
+  if (!isOnCurve(r)) return `<div class="note warn">${t('warn.offcurve')}</div>`;
+  return `<div class="note ok">✓ ${t('recvOk')}</div>`;
+}
+const receiverValid = (r) => isValidAddress(r) && r !== S.compromised;
+
+function step2() {
+  return `<section class="card"><h2>${t('s2.title')}</h2><p class="muted">${t('s2.body')}</p>
+  <input id="recv" placeholder="${t('s2.ph')}" value="${esc(S.receiver)}" spellcheck="false" autocomplete="off" autocapitalize="off">
+  <div id="recvcheck">${receiverChecks(S.receiver)}</div>
+  <div class="row"><button class="btn ghost" data-act="back">${t('back')}</button><button class="btn primary" data-act="to3" ${receiverValid(S.receiver) ? '' : 'disabled'}>${t('continue')}</button></div></section>`;
+}
+
+function walletButtons(role) {
+  const found = W.detected();
+  if (!found.length) {
+    const url = location.href;
+    return `<div class="note">${t('noWallet')}</div><div class="row">${W.WALLETS.filter(w => w.deeplink).map(w => `<a class="btn" href="${esc(w.deeplink(url))}">${t('openIn', { w: w.name })}</a>`).join('')}</div>`;
+  }
+  return `<div class="row">${found.map(w => `<button class="btn" data-act="connect" data-w="${w.id}" data-role="${role}">${t('connectW', { w: w.name })}${S.keys[w.id] ? ` · <span class="mono">${short(S.keys[w.id])}</span>` : ''}</button>`).join('')}</div>`;
+}
+
+function costs() {
+  if (!S.plan) return '';
+  const T = S.plan.totals;
+  const nonceDep = S.useNonce ? (S.nonceRent || 1_447_680) * T.txCount + 5000 * 2 : 0;
+  const need = T.baseFees + T.priority + T.ataRent + T.serviceFee + nonceDep;
+  const enough = (S.feeBalance ?? 0) >= need + 5000;
+  return `<table class="costs">
+   <tr><td>${t('c.network')} (${T.txCount} tx)</td><td>${sol(T.baseFees + T.priority)} SOL</td></tr>
+   <tr><td>${t('c.ata')}</td><td>${sol(T.ataRent)} SOL</td></tr>
+   ${S.useNonce ? `<tr><td>${t('c.nonce')}</td><td>${sol(nonceDep)} SOL</td></tr>` : ''}
+   <tr class="${FEE ? 'fee' : ''}"><td>${t('c.service')}</td><td>${FEE ? `${sol(FEE.lamports)} SOL` : t('c.noService')}</td></tr>
+   <tr class="total"><td>${t('c.total')}</td><td>${sol(need)} SOL</td></tr>
+   <tr><td>${t('c.balance')}</td><td class="${enough ? 'okc' : 'badc'}">${sol(S.feeBalance ?? 0)} SOL</td></tr>
+   <tr><td>${t('c.back')}</td><td class="okc">+${sol(T.rentBack)} SOL</td></tr></table>
+   ${enough ? '' : `<div class="note bad">${t('err.lowBalance')}</div>`}`;
+}
+
+function step3() {
+  return `<section class="card"><h2>${t('s3.title')}</h2><p class="muted">${t('s3.body')}</p>
+  ${S.feePayer ? `<div class="note ok">${t('feeConnected')} <b class="mono">${short(S.feePayer)}</b> · ${sol(S.feeBalance ?? 0)} SOL</div>` : ''}
+  ${walletButtons('fee')}
+  <div class="note">${t('mobileHint')}</div>
+  <label class="toggle"><input type="checkbox" data-act="nonceToggle" ${S.useNonce ? 'checked' : ''}> <span><b>${t('nonce.title')}</b><br><span class="muted small">${t('nonce.body')}</span></span></label>
+  <div class="row"><button class="btn ghost" data-act="back">${t('back')}</button><button class="btn primary" data-act="build" ${S.feePayer ? '' : 'disabled'}>${t('buildSim')}</button></div></section>`;
+}
+
+function signerRow(role, pk, signed) {
+  const id = walletFor(pk);
+  const blocked = role === 'auth' && S.useNonce && !S.session; // nonce accounts must be prepared by the safe wallet first
+  const title = role === 'fee' ? t('sig.fee') : t('sig.auth');
+  return `<div class="signer ${signed ? 'signed' : ''}"><div class="grow"><b>${title}</b><div class="mono small">${esc(pk)}</div>
+   <div class="small ${id ? 'okc' : 'muted'}">${signed ? '✓ ' + t('sig.done') : id ? t('sig.ready', { w: W.WALLETS.find(w => w.id === id).name }) : t('sig.switch', { pk: short(pk) })}</div></div>
+   ${signed ? '' : `<button class="btn ${id ? 'primary' : ''}" data-act="sign" data-role="${role}" ${id && !blocked ? '' : 'disabled'}>${t('sig.btn')}</button>`}</div>
+   ${blocked && !signed ? `<div class="note small">${t('sig.feeFirst')}</div>` : ''}
+   ${signed || id || blocked ? '' : walletButtons(role === 'fee' ? 'fee' : 'auth')}`;
+}
+
+function step4() {
+  const sess = S.session;
+  const meta = sess?.meta || (S.plan ? txMeta() : []);
+  const sims = sess?.sims || S.plan?.batches.map(b => b.sim) || [];
+  const txs = sess ? sess.txs.map(B.deserializeTx) : null;
+  const feeSigned = txs ? txs.every(x => B.hasSigned(x, sess.feePayer)) : false;
+  const authSigned = txs ? txs.every(x => B.hasSigned(x, sess.authority)) : false;
+  const ready = S.feeAck;
+  return `<section class="card"><h2>${t('s4.title')}</h2>
+  <p class="muted">${t('s4.body', { r: short(S.receiver) })}</p>
+  ${meta.map((m, i) => `<div class="tx"><div class="txh"><b>${t('tx')} ${m.n}/${meta.length}</b>
+     <span class="tag ${sims[i]?.ok ? 'ok' : 'bad'}">${sims[i]?.ok ? t('simOk', { cu: (sims[i].units || 0).toLocaleString() }) : t('simFail')}</span></div>
+     <ul>${m.items.map(it => `<li>${esc(it.label)} — ${it.transfers ? t('act.move') : ''}${it.transfers && it.closes ? ' + ' : ''}${it.closes ? t('act.closeShort') : ''}</li>`).join('')}
+     ${m.fee && FEE ? `<li class="fee">${t('feeLine', { sol: sol(FEE.lamports), to: short(FEE.to) })}</li>` : ''}</ul>
+     ${!sims[i]?.ok && sims[i]?.logs ? `<pre>${esc(sims[i].logs.slice(-8).join('\n'))}</pre>` : ''}</div>`).join('')}
+  ${costs()}
+  ${FEE ? `<label class="toggle"><input type="checkbox" data-act="feeAck" ${S.feeAck ? 'checked' : ''}> ${t('feeAck', { sol: sol(FEE.lamports) })}</label>` : ''}
+  <h3>${t('sigs')}</h3><p class="muted small">${t('sigs.body')}</p>
+  ${ready ? `${signerRow('fee', sess?.feePayer || S.feePayer, feeSigned)}${signerRow('auth', sess?.authority || S.compromised, authSigned)}` : `<div class="note">${t('ackFirst')}</div>`}
+  ${sess?.setupSig ? `<p class="small muted">${t('nonceReady')} <a href="${txLink(sess.setupSig)}" target="_blank" rel="noopener">Solscan ↗</a></p>` : ''}
+  <div class="note warn small">${t('phantomWarn')}</div>
+  <div class="row"><button class="btn ghost" data-act="back">${t('back')}</button><button class="btn ghost" data-act="reset">${t('startOver')}</button></div></section>`;
+}
+
+function step5() {
+  const sess = S.session; if (!sess) return '';
+  const allOk = sess.results.every(r => r.ok);
+  return `<section class="card"><h2>${allOk ? '🎉 ' + t('s5.ok') : t('s5.partial')}</h2>
+  <p class="muted">${t('s5.body', { r: esc(sess.receiver) })}</p>
+  ${sess.results.map((r, i) => `<div class="tx"><b>${t('tx')} ${i + 1}</b> <span class="tag ${r.ok ? 'ok' : 'bad'}">${r.ok ? t('confirmed') : t('failed')}</span>
+   ${r.sig ? `<div><a class="mono small" href="${txLink(r.sig)}" target="_blank" rel="noopener">${short(r.sig)} · Solscan ↗</a></div>` : ''}${r.err ? `<pre>${esc(r.err)}</pre>` : ''}</div>`).join('')}
+  <p><a href="${accLink(sess.receiver)}" target="_blank" rel="noopener">${t('viewReceiver')} ↗</a></p>
+  ${sess.useNonce && sess.nonces?.length ? (sess.cleanupSig ? `<div class="note ok">${t('refunded')} <a href="${txLink(sess.cleanupSig)}" target="_blank" rel="noopener">Solscan ↗</a></div>`
+     : `<div class="note">${t('refundHint')}</div>${walletFor(sess.feePayer) ? `<button class="btn" data-act="refund">${t('refundBtn')}</button>` : `<p class="small muted">${t('sig.switch', { pk: short(sess.feePayer) })}</p>${walletButtons('fee')}`}`) : ''}
+  <div class="note">${t('after')}</div>
+  <button class="btn ghost" data-act="reset">${t('newRecovery')}</button></section>`;
+}
+
+function howItWorks() {
+  return `<section class="card how"><h2>${t('how.title')}</h2><ol>${[1, 2, 3, 4].map(n => `<li>${t('how.' + n)}</li>`).join('')}</ol>
+  <h3>${t('faq.title')}</h3>${[1, 2, 3, 4, 5].map(n => `<details><summary>${t('faq.q' + n)}</summary><p>${t('faq.a' + n)}</p></details>`).join('')}</section>`;
+}
+
+function render() {
+  const steps = { 1: step1, 2: step2, 3: step3, 4: step4, 5: step5 };
+  $('#app').innerHTML = `${header()}<main>${settings()}${stepper()}
+   ${S.error ? `<div class="note bad err"><pre>${esc(S.error)}</pre></div>` : ''}
+   ${S.busy ? `<div class="busy"><span class="spin"></span>${esc(S.busy)}</div>` : ''}
+   ${steps[S.step]()}${howItWorks()}</main>
+   <footer><p>${t('footer.safe')}</p><p><a href="${REPO_URL}" target="_blank" rel="noopener">${t('footer.src')}</a> · ${t('footer.notrack')} · RPC: <span class="mono">${esc(new URL(S.rpc).host)}</span></p><p class="by">by Sazid</p></footer>`;
+}
+
+// ---------------------------------------------------------------- events
+document.addEventListener('click', (e) => {
+  const el = e.target.closest('[data-act]'); if (!el || S.busy) return;
+  const a = el.dataset.act;
+  if (el.tagName === 'INPUT') return; // handled by change
+  if (a === 'lang') { setLang(getLang() === 'en' ? 'bn' : 'en'); render(); }
+  if (a === 'settings') { S.showSettings = !S.showSettings; render(); }
+  if (a === 'saveRpc' || a === 'defRpc') {
+    const v = a === 'defRpc' ? DEFAULT_RPC : $('#rpc').value.trim();
+    try { const u = new URL(v); if (!/^https?:$/.test(u.protocol)) throw 0; S.rpc = v; localStorage.setItem('rescuesol.rpc', v); S.conn = new Connection(v, 'confirmed'); S.showSettings = false; S.notice = ''; S.error = ''; render(); }
+    catch { S.error = t('err.rpc'); render(); }
+  }
+  if (a === 'scan') doScan();
+  if (a === 'to2') { S.step = 2; saveSession(); render(); }
+  if (a === 'to3') { S.receiver = $('#recv').value.trim(); S.step = 3; saveSession(); refreshFeeBalance().then(render).catch(() => {}); render(); }
+  if (a === 'back') { if (S.step === 4 && S.session) { if (!confirm(t('confirmBack'))) return; } S.step = Math.max(1, S.step - 1); S.error = ''; render(); }
+  if (a === 'connect') connectWallet(el.dataset.w, el.dataset.role);
+  if (a === 'build') buildPlan();
+  if (a === 'sign') signAs(el.dataset.role);
+  if (a === 'refund') cleanupNonces();
+  if (a === 'reset') { if (confirm(t('confirmReset'))) resetAll(); }
+});
+document.addEventListener('change', (e) => {
+  const el = e.target;
+  if (el.dataset.sel) { el.checked ? S.select.add(el.dataset.sel) : S.select.delete(el.dataset.sel); render(); }
+  if (el.dataset.act === 'closeToggle') { S.closeAccounts = el.checked; render(); }
+  if (el.dataset.act === 'nonceToggle') { S.useNonce = el.checked; S.plan = null; saveSession(); render(); }
+  if (el.dataset.act === 'feeAck') { S.feeAck = el.checked; render(); }
+});
+document.addEventListener('input', (e) => {
+  if (e.target.id === 'addr') S.addrDraft = e.target.value;
+  if (e.target.id === 'recv') {
+    S.receiver = e.target.value.trim();
+    $('#recvcheck').innerHTML = receiverChecks(S.receiver);
+    const b = document.querySelector('[data-act="to3"]'); if (b) b.disabled = !receiverValid(S.receiver);
+  }
+});
+document.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.id === 'addr') doScan(); });
+
+// ---------------------------------------------------------------- boot
+loadSession();
+render();
+let watching = false;
+function startWatch() {
+  if (watching) return; watching = true;
+  W.eagerConnect().catch(() => {});
+  W.watch((id, pk) => { S.keys[id] = pk; if (!S.busy) render(); });
+}
+window.addEventListener('load', () => setTimeout(startWatch, 300));
+setTimeout(startWatch, 1200);
+if (S.step === 4 && S.session && !S.plan) { /* restored mid-signing: everything needed is in S.session */ }

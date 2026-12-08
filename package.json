@@ -1,0 +1,25 @@
+{
+  "name": "rescuesol",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "RescueSOL - open-source, non-custodial tool to move tokens and NFTs out of a compromised Solana wallet using a separate fee-payer wallet.",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "test:e2e": "node test/e2e.mjs",
+    "test:ui": "node test/ui-local.mjs"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@noble/curves": "1.9.7",
+    "@solana/spl-token": "0.4.15",
+    "@solana/web3.js": "1.99.0",
+    "buffer": "6.0.3"
+  },
+  "devDependencies": {
+    "playwright-core": "1.65.2",
+    "vite": "5.4.21"
+  }
+}

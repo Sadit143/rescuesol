@@ -1,0 +1,90 @@
+// Requires: solana-test-validator running, and `npm run build && npx vite preview --port 4173 --host 127.0.0.1`.
+// Headless UI test: mock Phantom (single app, two accounts, account switching) against a local validator.
+import { chromium } from 'playwright-core';
+import { Connection, Keypair, LAMPORTS_PER_SOL, SystemProgram, Transaction, PublicKey, sendAndConfirmTransaction, VersionedTransaction } from '@solana/web3.js';
+import { createMint, getOrCreateAssociatedTokenAccount, mintTo, TOKEN_PROGRAM_ID } from '@solana/spl-token';
+
+const RPC = 'http://127.0.0.1:8899';
+const c = new Connection(RPC, 'confirmed');
+const MEMO = new PublicKey('MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr');
+const safe = Keypair.generate(), victim = Keypair.generate(), issuer = Keypair.generate(), receiver = Keypair.generate();
+for (const k of [safe, victim, issuer]) { const s = await c.requestAirdrop(k.publicKey, 2 * LAMPORTS_PER_SOL); await c.confirmTransaction(s); }
+const usdc = await createMint(c, issuer, issuer.publicKey, null, 6);
+const a = await getOrCreateAssociatedTokenAccount(c, issuer, usdc, victim.publicKey);
+await mintTo(c, issuer, usdc, a.address, issuer, 102_630_000n);
+const nft = await createMint(c, issuer, issuer.publicKey, null, 0);
+const n = await getOrCreateAssociatedTokenAccount(c, issuer, nft, victim.publicKey);
+await mintTo(c, issuer, nft, n.address, issuer, 1n);
+await sendAndConfirmTransaction(c, new Transaction().add(SystemProgram.assign({ accountPubkey: victim.publicKey, programId: MEMO })), [victim]);
+console.log('victim', victim.publicKey.toBase58(), 'safe', safe.publicKey.toBase58(), 'receiver', receiver.publicKey.toBase58());
+
+const keys = { [safe.publicKey.toBase58()]: safe, [victim.publicKey.toBase58()]: victim };
+const browser = await chromium.launch({ executablePath: process.env.CHROME || '/usr/bin/google-chrome', args: ['--no-sandbox'] });
+const page = await browser.newPage({ viewport: { width: 390, height: 844 }, userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Phantom' });
+page.on('console', m => { if (m.type() === 'error') console.log('PAGE ERR', m.text()); });
+page.on('pageerror', e => console.log('PAGEERROR', e.message));
+await page.exposeFunction('__nodeSign', (pk, b64s) => b64s.map(b64 => { const tx = VersionedTransaction.deserialize(Buffer.from(b64, 'base64')); tx.sign([keys[pk]]); return Buffer.from(tx.serialize()).toString('base64'); }));
+await page.addInitScript(({ first, rpc }) => {
+  localStorage.setItem('rescuesol.rpc', rpc);
+  const ls = {}; let current = first; let connected = false;
+  const b64 = (u8) => btoa(String.fromCharCode(...u8)); const unb64 = (s) => Uint8Array.from(atob(s), ch => ch.charCodeAt(0));
+  const p = {
+    isPhantom: true,
+    get publicKey() { return connected ? { toString: () => current, toBase58: () => current } : null; },
+    async connect() { connected = true; return { publicKey: this.publicKey }; },
+    async disconnect() { connected = false; },
+    on(e, cb) { (ls[e] ||= []).push(cb); },
+    async signTransaction(tx) { window.__signLog = (window.__signLog || []).concat(current); return unb64((await window.__nodeSign(current, [b64(tx.serialize())]))[0]); },
+    async signAllTransactions(txs) { window.__signLog = (window.__signLog || []).concat(current + 'x' + txs.length); return (await window.__nodeSign(current, txs.map(t => b64(t.serialize())))).map(unb64); },
+  };
+  window.phantom = { solana: p };
+  window.__switch = (pk) => { current = pk; (ls.accountChanged || []).forEach(cb => cb({ toString: () => pk })); };
+}, { first: safe.publicKey.toBase58(), rpc: RPC });
+
+const URL0 = 'http://127.0.0.1:4173/rescuesol/';
+await page.goto(URL0);
+const shot = async (n) => page.screenshot({ path: `test/screens/${n}.png`, fullPage: true });
+await page.fill('#addr', victim.publicKey.toBase58());
+await page.click('[data-act=scan]');
+await page.waitForSelector('.status', { timeout: 30000 });
+await shot('1-scan');
+console.log('status:', await page.textContent('.status b'));
+await page.click('[data-act=to2]');
+await page.fill('#recv', victim.publicKey.toBase58());
+console.log('same-addr warn:', await page.textContent('#recvcheck'));
+await page.fill('#recv', receiver.publicKey.toBase58());
+await shot('2-recv');
+await page.click('[data-act=to3]');
+await page.click('[data-act=connect][data-role=fee]');
+await page.waitForSelector('text=Fee payer:');
+await page.click('[data-act=build]');
+await page.waitForSelector('.tx', { timeout: 60000 });
+await shot('3-approve');
+const ack = await page.$('[data-act=feeAck]'); if (ack) await ack.check();
+// pass 1: safe wallet signs (prepares nonce, partial-signs)
+await page.click('[data-act=sign][data-role=fee]');
+await page.waitForSelector('.signer.signed', { timeout: 60000 });
+await shot('4-after-pass1');
+// simulate a page reload mid-flow (in-app browser reload) -> state restored from sessionStorage
+await page.reload();
+await page.waitForSelector('.signer.signed', { timeout: 20000 });
+// switch account inside the same wallet app to the compromised one
+await page.evaluate((pk) => window.__switch(pk), victim.publicKey.toBase58());
+await page.waitForSelector('[data-act=sign][data-role=auth]:not([disabled])', { timeout: 10000 });
+await page.click('[data-act=sign][data-role=auth]');
+await page.waitForSelector('text=Recovery complete', { timeout: 90000 });
+await shot('5-result');
+const links = await page.$$eval('a[href*="solscan.io/tx/"]', as => as.map(a => a.href));
+console.log('result links', links);
+// refund nonce deposit: switch back to safe
+await page.evaluate((pk) => window.__switch(pk), safe.publicKey.toBase58());
+await page.waitForSelector('[data-act=refund]', { timeout: 10000 });
+await page.click('[data-act=refund]');
+await page.waitForSelector('text=Deposit refunded', { timeout: 60000 });
+await shot('6-refunded');
+console.log('signLog', await page.evaluate(() => window.__signLog));
+const parsed = await c.getParsedTokenAccountsByOwner(receiver.publicKey, { programId: TOKEN_PROGRAM_ID });
+console.log('receiver tokens', parsed.value.map(v => v.account.data.parsed.info.mint.slice(0, 6) + ':' + v.account.data.parsed.info.tokenAmount.uiAmountString));
+// Bangla toggle screenshot
+await page.click('[data-act=lang]'); await shot('7-bangla');
+await browser.close();
