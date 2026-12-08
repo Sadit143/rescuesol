@@ -16,6 +16,14 @@ export const FEE_LAMPORTS = 5_000_000;
 // in Settings; the public endpoint is heavily rate-limited.
 export const DEFAULT_RPC = 'https://api.mainnet-beta.solana.com';
 
+// Keyless public endpoints tried in order (per RPC method) when no custom RPC is set.
+// The official endpoint often answers 403 to browser requests, and free public
+// endpoints block some methods, so a personal RPC URL is strongly recommended.
+export const PUBLIC_FALLBACK_RPCS = [
+  DEFAULT_RPC,
+  'https://solana-rpc.publicnode.com',
+];
+
 // Explorer used for result links. `cluster` query is appended automatically
 // when the RPC looks like devnet/testnet.
 export const EXPLORER_TX = 'https://solscan.io/tx/';

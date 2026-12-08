@@ -27,9 +27,10 @@ export function isOnCurve(s) {
 
 function chunk(arr, n) { const out = []; for (let i = 0; i < arr.length; i += n) out.push(arr.slice(i, i + n)); return out; }
 
-async function getMultiple(connection, keys) {
+// chunks of 10: some free public RPCs reject larger getMultipleAccounts requests
+export async function getMultiple(connection, keys) {
   const res = [];
-  for (const c of chunk(keys, 100)) res.push(...(await connection.getMultipleAccountsInfo(c, 'confirmed')));
+  for (const c of chunk(keys, 10)) res.push(...(await connection.getMultipleAccountsInfo(c, 'confirmed')));
   return res;
 }
 
@@ -75,19 +76,28 @@ export function classifyWallet(info) {
  * Scan a wallet. Returns { address, wallet, items, solRecoverable }
  * items: one per token account with a `status` and `actions` the builder can do.
  */
-export async function scanWallet(connection, address) {
+export async function scanWallet(connection, address, { onProgress = () => {}, maxHistory = 200 } = {}) {
   const owner = new PublicKey(address);
   const info = await connection.getAccountInfo(owner, 'confirmed');
   const wallet = classifyWallet(info);
   const solDirectlyRecoverable = wallet.kind === 'normal'; // only then can the owner key move SOL
 
   const tokenAccounts = [];
-  for (const programId of [TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID]) {
-    const res = await connection.getTokenAccountsByOwner(owner, { programId }, 'confirmed');
-    for (const { pubkey, account } of res.value) {
-      try { tokenAccounts.push({ programId, acc: unpackAccount(pubkey, account, programId), lamports: account.lamports }); }
-      catch (e) { /* not a token account */ }
+  let partial = false;
+  try {
+    for (const programId of [TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID]) {
+      const res = await connection.getTokenAccountsByOwner(owner, { programId }, 'confirmed');
+      for (const { pubkey, account } of res.value) {
+        try { tokenAccounts.push({ programId, acc: unpackAccount(pubkey, account, programId), lamports: account.lamports }); }
+        catch (e) { /* not a token account */ }
+      }
     }
+  } catch (e) {
+    // Keyless public RPCs often block this indexed query. Fall back to discovery via history + known mints.
+    if (!/blocked|forbidden|403|429|personal token|too many|api key|All RPC/i.test(String(e?.message || e))) throw e;
+    partial = true;
+    tokenAccounts.length = 0;
+    tokenAccounts.push(...(await discoverTokenAccounts(connection, owner, onProgress, maxHistory)));
   }
 
   const mintKeys = [...new Map(tokenAccounts.map(t => [t.acc.mint.toBase58(), t.acc.mint])).values()];
@@ -168,7 +178,7 @@ export async function scanWallet(connection, address) {
 
   items.sort((a, b) => Number(b.canTransfer) - Number(a.canTransfer) || (b.amount > a.amount ? 1 : -1));
   const rentInTokenAccounts = items.filter(i => i.canClose).reduce((s, i) => s + i.lamports, 0);
-  return { address: owner.toBase58(), wallet, solDirectlyRecoverable, items, rentInTokenAccounts, scannedAt: Date.now() };
+  return { address: owner.toBase58(), wallet, solDirectlyRecoverable, items, rentInTokenAccounts, partial, scannedAt: Date.now() };
 }
 
 function unpackTokenMetadataSafe(mint) {
@@ -186,3 +196,59 @@ export function formatUnits(amount, decimals) {
   return frac ? `${whole}.${frac}` : whole.toString();
 }
 export const sol = (lamports) => (Number(lamports) / LAMPORTS_PER_SOL).toLocaleString('en-US', { maximumFractionDigits: 9 });
+
+// ---- keyless fallback discovery -------------------------------------------------------------
+// Every token account a wallet owns was (almost always) created in a transaction that references
+// the wallet (ATA creation lists the owner). We read recent history and collect token accounts whose
+// owner is this wallet, plus the ATAs of well-known mints, then load their current state.
+const POPULAR_MINTS = Object.keys(KNOWN).concat([
+  'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263', // BONK
+  'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN', // JUP
+  'mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So', // mSOL
+  'J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn', // jitoSOL
+  '7vfCXTUXx5WJV5JADk17DUJ4ksgau7utNKj4b963voxs', // ETH (Wormhole)
+  'EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm', // WIF
+  'HZ1JovNiVvGrGNiiYvEozEVgZ58xaU3RKwX8eACQBCt3', // PYTH
+  '4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R', // RAY
+]);
+
+async function discoverTokenAccounts(connection, owner, onProgress, maxHistory) {
+  const { getAssociatedTokenAddressSync } = await import('@solana/spl-token');
+  const cand = new Map(); // address -> programId (or null)
+  for (const m of POPULAR_MINTS) for (const pid of [TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID]) {
+    try { cand.set(getAssociatedTokenAddressSync(new PublicKey(m), owner, true, pid).toBase58(), null); } catch {}
+  }
+  let before; const sigs = [];
+  while (sigs.length < maxHistory) {
+    const page = await connection.getSignaturesForAddress(owner, { before, limit: Math.min(1000, maxHistory - sigs.length) }, 'confirmed');
+    if (!page.length) break;
+    sigs.push(...page.map(p => p.signature)); before = page[page.length - 1].signature;
+    if (page.length < 1000) break;
+  }
+  const me = owner.toBase58();
+  let done = 0;
+  const worker = async (list) => {
+    for (const sig of list) {
+      try {
+        const tx = await connection.getParsedTransaction(sig, { maxSupportedTransactionVersion: 0, commitment: 'confirmed' });
+        const keys = tx?.transaction?.message?.accountKeys?.map(k => (k.pubkey || k).toString()) || [];
+        for (const b of [...(tx?.meta?.preTokenBalances || []), ...(tx?.meta?.postTokenBalances || [])]) {
+          if (b.owner === me && keys[b.accountIndex]) cand.set(keys[b.accountIndex], b.programId || null);
+        }
+      } catch {}
+      onProgress(++done, sigs.length);
+    }
+  };
+  const lanes = 4; const parts = Array.from({ length: lanes }, (_, i) => sigs.filter((_, k) => k % lanes === i));
+  await Promise.all(parts.map(worker));
+  const addrs = [...cand.keys()].map(a => new PublicKey(a));
+  const infos = await getMultiple(connection, addrs);
+  const out = [];
+  infos.forEach((info, i) => {
+    if (!info) return;
+    const pid = info.owner;
+    if (!pid.equals(TOKEN_PROGRAM_ID) && !pid.equals(TOKEN_2022_PROGRAM_ID)) return;
+    try { const acc = unpackAccount(addrs[i], info, pid); if (acc.owner.equals(owner)) out.push({ programId: pid, acc, lamports: info.lamports }); } catch {}
+  });
+  return out;
+}

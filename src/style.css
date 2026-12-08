@@ -51,3 +51,4 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:10px 16px 40p
 @media (min-width:640px){main{padding:20px}.card{padding:22px}}
 .status,.note,.signer,.tx,.item,dd{overflow-wrap:anywhere}main{overflow-x:hidden}
 .card{overflow-wrap:anywhere}
+.linkbtn{background:none;border:0;color:var(--teal);font:inherit;font-weight:600;cursor:pointer;padding:0;text-decoration:underline}

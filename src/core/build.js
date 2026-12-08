@@ -11,6 +11,7 @@ import {
   createTransferCheckedWithTransferHookInstruction,
 } from '@solana/spl-token';
 import { ed25519 } from '@noble/curves/ed25519';
+import { getMultiple } from './scan.js';
 
 export const MAX_TX_BYTES = 1232;
 export const MAX_CU = 1_400_000;
@@ -26,7 +27,7 @@ export async function buildGroups(connection, { scan, receiver, feePayer, closeA
   const owner = pk(scan.address), recv = pk(receiver), payer = pk(feePayer);
   const chosen = scan.items.filter(i => (select ? select.has(i.address) : true) && (i.canTransfer || (closeAccounts && i.canClose)));
   const atas = chosen.map(i => getAssociatedTokenAddressSync(pk(i.mint), recv, true, pk(i.programId)));
-  const ataInfos = atas.length ? await connection.getMultipleAccountsInfo(atas, 'confirmed') : [];
+  const ataInfos = atas.length ? await getMultiple(connection, atas) : [];
   const rentCache = new Map();
   const rentFor = async (len) => { if (!rentCache.has(len)) rentCache.set(len, await connection.getMinimumBalanceForRentExemption(len)); return rentCache.get(len); };
 
@@ -106,7 +107,7 @@ export async function simulate(connection, vtx, { replace = true } = {}) {
 
 export async function suggestPriorityFee(connection, accounts = []) {
   try {
-    const fees = await connection.getRecentPrioritizationFees({ lockedWritableAccounts: accounts.slice(0, 128).map(pk) });
+    const fees = await connection.getRecentPrioritizationFees({ lockedWritableAccounts: accounts.slice(0, 10).map(pk) });
     const vals = fees.map(f => f.prioritizationFee).filter(v => v > 0).sort((a, b) => a - b);
     const p75 = vals.length ? vals[Math.floor(vals.length * 0.75)] : 0;
     return Math.min(Math.max(p75, 20_000), 1_000_000);
@@ -161,7 +162,7 @@ export function buildNonceSetupTx({ feePayer, count, rent, blockhash, cuPrice = 
 }
 
 export async function fetchNonces(connection, pubkeys) {
-  const infos = await connection.getMultipleAccountsInfo(pubkeys.map(pk), 'confirmed');
+  const infos = await getMultiple(connection, pubkeys.map(pk));
   return infos.map((info, i) => {
     if (!info) throw new Error(`Nonce account ${pubkeys[i]} not found`);
     const n = NonceAccount.fromAccountData(info.data);

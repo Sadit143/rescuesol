@@ -66,6 +66,16 @@ Everything is in [`src/config.js`](src/config.js):
 | `FEE_ADDRESS` | Wallet that receives the service fee. **Empty string = service fee disabled** (no fee instruction, UI shows "None"). |
 | `FEE_LAMPORTS` | Fee per recovery in lamports (default `5_000_000` = 0.005 SOL). |
 | `DEFAULT_RPC` | Default RPC (`https://api.mainnet-beta.solana.com`). Users can paste their own RPC (e.g. Helius) under ⚙︎ RPC. |
+| `PUBLIC_FALLBACK_RPCS` | Keyless endpoints tried in order, per RPC method, while no custom RPC is set. |
+
+### About RPCs
+
+Keyless public RPCs are restrictive from a browser: `api.mainnet-beta.solana.com` answers **403** to
+browser requests, and `solana-rpc.publicnode.com` blocks `getTokenAccountsByOwner` and limits
+`getMultipleAccounts` to 10 keys. RescueSOL fails over between them automatically and, when the token
+index is blocked, runs a **free-RPC discovery mode** (token accounts found from the wallet's last 200
+transactions plus ATAs of popular mints), clearly flagged in the UI as possibly incomplete. For a
+complete scan, paste your own RPC URL (a free Helius key works) under ⚙︎ RPC.
 
 When enabled, the fee is shown in the cost table and on the first transaction, and the user must tick
 a confirmation box before signing.
@@ -85,8 +95,12 @@ npm run dev          # local dev server
 npm run build        # static files in dist/
 
 # end-to-end test of the transaction builder against a real validator
-solana-test-validator --reset &      # or RPC=https://api.devnet.solana.com (needs funded keys)
+solana-test-validator --reset &      # or RPC=https://api.devnet.solana.com (needs airdrops to work)
 npm run test:e2e
+
+# UI test (headless Chrome + mock wallet that switches accounts and reloads mid-flow)
+npm run build && npx vite preview --port 4173 --host 127.0.0.1 &
+npm run test:ui
 ```
 
 `test/e2e.mjs` creates a wallet with SPL tokens, a Token-2022 token with a transfer fee, an NFT, an empty
@@ -102,6 +116,8 @@ single-app wallet that switches accounts and reloads mid-flow.
 * SOL held directly in a reassigned / attacker-nonce wallet cannot be recovered (by anyone).
 * Not supported: frozen token accounts (incl. most Metaplex programmable NFTs, which need Token Metadata
   transfers), compressed NFTs, staked SOL, DeFi positions, Token-2022 confidential transfers.
+* Free-RPC discovery mode can miss token accounts that never appeared in the last 200 transactions
+  (e.g. airdropped spam created with `InitializeAccount3`). Use your own RPC for a complete scan.
 * If the attacker still has the key or a delegate on a token, they can move it first. Act quickly.
 * Wallets may show "Failed to simulate" for the compromised account; this is expected.
 

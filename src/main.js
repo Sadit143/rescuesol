@@ -1,6 +1,8 @@
 import './polyfill.js';
 import './style.css';
-import { Connection, PublicKey } from '@solana/web3.js';
+import { PublicKey } from '@solana/web3.js';
+import { makeConnection } from './core/rpc.js';
+import { PUBLIC_FALLBACK_RPCS } from './config.js';
 import { FEE_ADDRESS, FEE_LAMPORTS, DEFAULT_RPC, EXPLORER_TX, EXPLORER_ACCOUNT, REPO_URL } from './config.js';
 import { scanWallet, isValidAddress, isOnCurve, sol } from './core/scan.js';
 import * as B from './core/build.js';
@@ -17,7 +19,8 @@ const S = {
   keys: {}, busy: '', error: '', notice: '', feeAck: !FEE,
   session: null, // { txs:[b64], meta:[], nonces:[], useNonce, lastValid, results:[], setupSig, cleanupSig, sent:[] }
 };
-S.conn = new Connection(S.rpc, 'confirmed');
+const connFor = (url) => makeConnection(url === DEFAULT_RPC ? PUBLIC_FALLBACK_RPCS : [url]);
+S.conn = connFor(S.rpc);
 const $ = (sel) => document.querySelector(sel);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const short = (a) => a ? `${a.slice(0, 4)}…${a.slice(-4)}` : '';
@@ -46,7 +49,7 @@ async function run(label, fn) {
 }
 function humanError(e) {
   const m = String(e?.message || e);
-  if (/429|Too many requests/i.test(m)) return t('err.ratelimit');
+  if (/429|403|Too many requests|Access forbidden|Request blocked|personal token|All RPC endpoints/i.test(m)) return t('err.ratelimit');
   if (/User rejected|rejected the request|declined/i.test(m)) return t('err.rejected');
   if (/Failed to fetch|NetworkError/i.test(m)) return t('err.network');
   return m + (e?.logs ? '\n' + e.logs.slice(-6).join('\n') : '');
@@ -58,7 +61,7 @@ async function doScan() {
   const addr = $('#addr').value.trim();
   if (!isValidAddress(addr)) { S.error = t('err.badaddr'); return render(); }
   await run(t('busy.scan'), async () => {
-    S.compromised = addr; S.scan = await scanWallet(S.conn, addr);
+    S.compromised = addr; S.scan = await scanWallet(S.conn, addr, { onProgress: (d, n) => { S.busy = t('busy.history', { d, n }); const el = document.querySelector('.busy'); if (el) el.lastChild.textContent = S.busy; } });
     S.select = new Set(S.scan.items.filter(i => i.canTransfer || i.canClose).map(i => i.address));
     S.plan = null; S.session = null; saveSession();
   });
@@ -241,6 +244,7 @@ function step1() {
     res = `${walletBadge(sc.wallet)}
     ${sc.wallet.kind !== 'normal' && sc.wallet.lamports > 0 ? `<div class="note warn">${t('solLost', { sol: sol(sc.wallet.lamports) })}</div>` : ''}
     ${sc.wallet.kind === 'normal' ? `<div class="note">${t('normalHint')}</div>` : ''}
+    ${sc.partial ? `<div class="note warn">${t('partialScan')}</div>` : ''}
     <h3>${t('assets')} (${sc.items.length})</h3>
     ${sc.items.length ? `<div class="items">${sc.items.map(itemRow).join('')}</div>` : `<p class="muted">${t('noTokens')}</p>`}
     <label class="toggle"><input type="checkbox" data-act="closeToggle" ${S.closeAccounts ? 'checked' : ''}> ${t('closeOpt', { sol: sol(sc.rentInTokenAccounts) })}</label>
@@ -248,7 +252,8 @@ function step1() {
   }
   return `<section class="card"><h2>${t('s1.title')}</h2><p class="muted">${t('s1.body')}</p>
     <input id="addr" placeholder="${t('s1.ph')}" value="${esc(S.addrDraft ?? S.compromised)}" spellcheck="false" autocomplete="off" autocapitalize="off">
-    <button class="btn primary" data-act="scan">${t('scan')}</button>${res}</section>`;
+    <button class="btn primary" data-act="scan">${t('scan')}</button>
+    ${S.rpc === DEFAULT_RPC ? `<p class="small muted">${t('rpcTip')} <button class="linkbtn" data-act="settings">⚙︎ RPC</button></p>` : ''}${res}</section>`;
 }
 
 function receiverChecks(r) {
@@ -374,7 +379,7 @@ document.addEventListener('click', (e) => {
   if (a === 'settings') { S.showSettings = !S.showSettings; render(); }
   if (a === 'saveRpc' || a === 'defRpc') {
     const v = a === 'defRpc' ? DEFAULT_RPC : $('#rpc').value.trim();
-    try { const u = new URL(v); if (!/^https?:$/.test(u.protocol)) throw 0; S.rpc = v; localStorage.setItem('rescuesol.rpc', v); S.conn = new Connection(v, 'confirmed'); S.showSettings = false; S.notice = ''; S.error = ''; render(); }
+    try { const u = new URL(v); if (!/^https?:$/.test(u.protocol)) throw 0; S.rpc = v; localStorage.setItem('rescuesol.rpc', v); S.conn = connFor(v); S.showSettings = false; S.notice = ''; S.error = ''; render(); }
     catch { S.error = t('err.rpc'); render(); }
   }
   if (a === 'scan') doScan();
