@@ -13,7 +13,7 @@ async function scenario(name, { storage = {}, setup, expectRows = 3, extra } = {
   await page.goto(URL_, { waitUntil: 'networkidle' });
   await page.fill('#addr', WALLET);
   await page.click('[data-act=scan]');
-  await page.waitForFunction(() => document.querySelector('.items') || document.querySelector('p.muted')?.textContent.includes('No token accounts'), null, { timeout: 120000 });
+  await page.waitForFunction(() => document.querySelector('.tiles') || document.querySelector('.items') || document.querySelector('p.muted')?.textContent.includes('No token accounts'), null, { timeout: 120000 });
   const rows = await page.locator('.items .item, .items > *').count();
   const text = await page.innerText('main');
   let ok = rows >= expectRows;

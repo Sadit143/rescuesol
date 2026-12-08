@@ -4,7 +4,7 @@ const ctx = await browser.newContext({ ...devices['Pixel 7'], locale: 'en-US' })
 page.on('pageerror', e => console.log('PAGEERROR', e.message));
 await page.goto(process.env.URL || 'https://sadit143.github.io/rescuesol/', { waitUntil: 'networkidle' });
 console.log('build', (await page.innerText('footer')).match(/build (\S+)/)?.[1]);
-await page.fill('#addr', '86xCnPeV69n6t3DnyGvkKobf9FdN2H9oiVDdaMpo2MMY');
+await page.fill('#addr', process.env.WALLET || '86xCnPeV69n6t3DnyGvkKobf9FdN2H9oiVDdaMpo2MMY');
 await page.click('[data-act=scan]');
 await page.waitForSelector('.tiles', { timeout: 300000 });
 console.log('tiles', await page.$$eval('.tile', els => els.map(e => e.textContent.replace(/\s+/g, ' ').trim())));
