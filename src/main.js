@@ -11,12 +11,15 @@ import * as W from './wallets.js';
 import { t, setLang, getLang } from './i18n.js';
 
 // ---------------------------------------------------------------- state
-const OLD_PUBLIC_DEFAULTS = ['https://api.mainnet-beta.solana.com'];
+// A custom RPC is only honoured when it was saved by this version (key v2). Anything saved by older
+// builds (old defaults, endpoints that cannot list token accounts) is dropped so it cannot hide tokens.
+const RPC_KEY = 'rescuesol.rpc.v2';
 function initialRpc() {
   try {
-    const v = localStorage.getItem('rescuesol.rpc');
-    // Older builds defaulted to the official endpoint, which refuses browser requests.
-    if (!v || OLD_PUBLIC_DEFAULTS.includes(v.replace(/\/$/, ''))) return DEFAULT_RPC;
+    try { localStorage.removeItem('rescuesol.rpc'); } catch {}
+    const v = localStorage.getItem(RPC_KEY);
+    if (!v) return DEFAULT_RPC;
+    const u = new URL(v); if (!/^https?:$/.test(u.protocol)) return DEFAULT_RPC;
     return v;
   } catch { return DEFAULT_RPC; }
 }
@@ -67,11 +70,33 @@ function humanError(e) {
 const walletFor = (pk) => Object.entries(S.keys).find(([, k]) => k === pk)?.[0] || null;
 
 // ---------------------------------------------------------------- actions
+// Stale-bundle protection: GitHub Pages lets browsers cache index.html for ~10 minutes and a tab left open
+// keeps running old JS. version.json is fetched uncached; if it names a different build we reload once.
+async function checkVersion() {
+  if (typeof __BUILD__ === 'undefined' || __BUILD__ === 'dev') return;
+  try {
+    const r = await fetch(`${import.meta.env.BASE_URL}version.json?t=${Date.now()}`, { cache: 'no-store' });
+    const v = (await r.json()).build;
+    if (!v || v === __BUILD__) return;
+    const key = 'rescuesol.reloaded.' + v;
+    if (!sessionStorage.getItem(key) && !S.session?.txs?.length) { sessionStorage.setItem(key, '1'); saveSession(); location.replace(`${location.pathname}?v=${v}`); await new Promise(() => {}); }
+    S.stale = v;
+  } catch {}
+}
+
 async function doScan() {
   const addr = $('#addr').value.trim();
   if (!isValidAddress(addr)) { S.error = t('err.badaddr'); return render(); }
   await run(t('busy.scan'), async () => {
-    S.compromised = addr; S.scan = await scanWallet(S.conn, addr, { onProgress: (d, n) => { S.busy = t('busy.history', { d, n }); const el = document.querySelector('.busy'); if (el) el.lastChild.textContent = S.busy; } });
+    await checkVersion();
+    S.compromised = addr;
+    if (S.compromised !== S.mintsFor) { S.extraMints = []; S.mintsFor = addr; }
+    const progress = (d, n) => { S.busy = t('busy.history', { d, n }); const el = document.querySelector('.busy'); if (el) el.lastChild.textContent = S.busy; };
+    S.scan = await scanWallet(S.conn, addr, { extraMints: S.extraMints, onProgress: progress });
+    // A custom RPC that cannot list token accounts must not hide them: retry once through the public chain.
+    if (S.scan.partial && S.rpc !== DEFAULT_RPC) {
+      try { const alt = await scanWallet(connFor(DEFAULT_RPC), addr, { extraMints: S.extraMints, onProgress: progress }); if (!alt.partial || alt.items.length > S.scan.items.length) { S.scan = alt; S.notice = t('rpcFellBack'); } } catch {}
+    }
     S.select = new Set(S.scan.items.filter(i => i.canTransfer || i.canClose).map(i => i.address));
     S.plan = null; S.session = null; saveSession();
   });
@@ -289,13 +314,17 @@ function step1() {
     res = `${walletBadge(sc.wallet)}
     ${sc.wallet.kind !== 'normal' && sc.wallet.lamports > 0 ? `<div class="note warn">${t('solLost', { sol: sol(sc.wallet.lamports) })}</div>` : ''}
     ${sc.wallet.kind === 'normal' ? `<div class="note">${t('normalHint')}</div>` : ''}
-    ${sc.partial ? `<div class="note warn">${t('partialScan')}</div>` : ''}
+    ${sc.partial ? `<div class="note warn">${t('partialScan')}${sc.partialWhy ? `<div class="small muted mono">${esc(sc.partialWhy)}</div>` : ''}</div>` : ''}
     ${(() => {
       const nfts = sc.items.filter(i => i.isNft), toks = sc.items.filter(i => !i.isNft);
       if (!sc.items.length) return `<h3>${t('assets')} (0)</h3><p class="muted">${t('noTokens')}</p>`;
       return `${toks.length ? `<h3>${t('assets')} (${toks.length})</h3><div class="items">${toks.map(itemRow).join('')}</div>` : ''}
       ${nfts.length ? `<h3>${t('collectibles')} (${nfts.length})</h3><div class="items">${nfts.map(itemRow).join('')}</div><p class="small muted">${t('nftNote')}</p>` : ''}`;
     })()}
+    <details class="addmint" ${sc.partial || !sc.items.length ? 'open' : ''}><summary>${t('addMintTitle')}</summary>
+      <p class="small muted">${t('addMintBody')}</p>
+      <input id="mintAddr" placeholder="${t('addMintPh')}" spellcheck="false" autocomplete="off" autocapitalize="off">
+      <button class="btn" data-act="addMint">${t('addMintBtn')}</button></details>
     <label class="toggle"><input type="checkbox" data-act="closeToggle" ${S.closeAccounts ? 'checked' : ''}> ${t('closeOpt', { sol: sol(sc.rentInTokenAccounts) })}</label>
     <button class="btn primary" data-act="to2" ${movable.length && S.select.size ? '' : 'disabled'}>${t('continue')}</button>`;
   }
@@ -416,6 +445,8 @@ function howItWorks() {
 function render() {
   const steps = { 1: step1, 2: step2, 3: step3, 4: step4, 5: step5 };
   $('#app').innerHTML = `${header()}<main>${walletPanel()}${settings()}${stepper()}
+   ${S.stale ? `<div class="note warn">${t('staleBuild')} <button class="btn" data-act="reload">${t('reloadNow')}</button></div>` : ''}
+   ${S.notice ? `<div class="note">${esc(S.notice)}</div>` : ''}
    ${S.error ? `<div class="note bad err"><pre>${esc(S.error)}</pre></div>` : ''}
    ${S.busy ? `<div class="busy"><span class="spin"></span>${esc(S.busy)}</div>` : ''}
    ${steps[S.step]()}${howItWorks()}</main>
@@ -437,10 +468,17 @@ document.addEventListener('click', (e) => {
   }
   if (a === 'saveRpc' || a === 'defRpc') {
     const v = a === 'defRpc' ? DEFAULT_RPC : $('#rpc').value.trim();
-    try { const u = new URL(v); if (!/^https?:$/.test(u.protocol)) throw 0; S.rpc = v; localStorage.setItem('rescuesol.rpc', v); S.conn = connFor(v); S.showSettings = false; S.notice = ''; S.error = ''; render(); }
+    try { const u = new URL(v); if (!/^https?:$/.test(u.protocol)) throw 0; S.rpc = v; (a === 'defRpc' ? localStorage.removeItem(RPC_KEY) : localStorage.setItem(RPC_KEY, v)); S.conn = connFor(v); S.showSettings = false; S.notice = ''; S.error = ''; render(); }
     catch { S.error = t('err.rpc'); render(); }
   }
   if (a === 'scan') doScan();
+  if (a === 'addMint') {
+    const m = ($('#mintAddr')?.value || '').trim();
+    if (!isValidAddress(m)) { S.error = t('err.badaddr'); return render(); }
+    S.extraMints = [...new Set([...(S.extraMints || []), m])]; S.mintsFor = S.compromised;
+    $('#addr').value = S.compromised; doScan();
+  }
+  if (a === 'reload') { location.replace(`${location.pathname}?v=${Date.now()}`); }
   if (a === 'to2') { S.step = 2; saveSession(); render(); }
   if (a === 'to3') {
     S.receiver = $('#recv').value.trim(); S.step = 3;

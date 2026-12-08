@@ -102,19 +102,23 @@ export function classifyWallet(info) {
  * Scan a wallet. Returns { address, wallet, items, solRecoverable }
  * items: one per token account with a `status` and `actions` the builder can do.
  */
-export async function scanWallet(connection, address, { onProgress = () => {}, maxHistory = 200 } = {}) {
+export async function scanWallet(connection, address, { onProgress = () => {}, maxHistory = 200, extraMints = [] } = {}) {
   const owner = new PublicKey(address);
   const info = await connection.getAccountInfo(owner, 'confirmed');
   const wallet = classifyWallet(info);
   const solDirectlyRecoverable = wallet.kind === 'normal'; // only then can the owner key move SOL
 
   const tokenAccounts = [];
-  let partial = false;
+  let partial = false, partialWhy = '';
   try {
     const failed = [];
     for (const programId of [TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID]) {
       try {
-        const res = await connection.getTokenAccountsByOwner(owner, { programId }, 'confirmed');
+        let res;
+        for (let attempt = 0; ; attempt++) { // one retry: mobile networks drop requests now and then
+          try { res = await connection.getTokenAccountsByOwner(owner, { programId }, 'confirmed'); break; }
+          catch (e) { if (attempt >= 1) throw e; await new Promise(r => setTimeout(r, 700)); }
+        }
         for (const { pubkey, account } of res.value) {
           try { tokenAccounts.push({ programId, acc: unpackAccount(pubkey, account, programId), lamports: account.lamports }); }
           catch (e) { /* not a token account */ }
@@ -124,10 +128,16 @@ export async function scanWallet(connection, address, { onProgress = () => {}, m
     if (failed.length) throw failed[0];
   } catch (e) {
     // Keyless public RPCs often block this indexed query. Fall back to discovery via history + known mints.
-    if (!/blocked|forbidden|403|429|personal token|too many|api key|excluded|All RPC/i.test(String(e?.message || e))) throw e;
-    partial = true;
+    if (!/blocked|forbidden|403|429|personal token|too many|api key|excluded|All RPC|fetch|network|timeout|abort|load failed|Internal|502|503|504/i.test(String(e?.message || e))) throw e;
+    partial = true; partialWhy = connection.rescueDiag?.() || String(e?.message || e).slice(0, 120);
     const seen = new Set(tokenAccounts.map(t => t.acc.address.toBase58()));
     for (const t of await discoverTokenAccounts(connection, owner, onProgress, maxHistory)) if (!seen.has(t.acc.address.toBase58())) tokenAccounts.push(t);
+  }
+
+  // Tokens the user named by mint address (works on every RPC: only plain account reads are needed)
+  if (extraMints.length) {
+    const seen = new Set(tokenAccounts.map(t => t.acc.address.toBase58()));
+    for (const t of await accountsForMints(connection, owner, extraMints)) if (!seen.has(t.acc.address.toBase58())) tokenAccounts.push(t);
   }
 
   const mintKeys = [...new Map(tokenAccounts.map(t => [t.acc.mint.toBase58(), t.acc.mint])).values()];
@@ -223,7 +233,7 @@ export async function scanWallet(connection, address, { onProgress = () => {}, m
 
   items.sort((a, b) => Number(b.canTransfer) - Number(a.canTransfer) || (b.amount > a.amount ? 1 : -1));
   const rentInTokenAccounts = items.filter(i => i.canClose).reduce((s, i) => s + i.lamports, 0);
-  return { address: owner.toBase58(), wallet, solDirectlyRecoverable, items, rentInTokenAccounts, partial, scannedAt: Date.now() };
+  return { address: owner.toBase58(), wallet, solDirectlyRecoverable, items, rentInTokenAccounts, partial, scannedAt: Date.now(), partialWhy, extraMints };
 }
 
 function unpackTokenMetadataSafe(mint) {
@@ -252,10 +262,32 @@ const POPULAR_MINTS = Object.keys(KNOWN).concat([
   'mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So', // mSOL
   'J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn', // jitoSOL
   '7vfCXTUXx5WJV5JADk17DUJ4ksgau7utNKj4b963voxs', // ETH (Wormhole)
+  'PAWSxhjTyNJELywYiYTxCN857utnYmWXu7Q59Vgn6ZQ', // PAWS
   'EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm', // WIF
   'HZ1JovNiVvGrGNiiYvEozEVgZ58xaU3RKwX8eACQBCt3', // PYTH
   '4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R', // RAY
 ]);
+
+/** Token accounts of `owner` for the given mint addresses (associated token accounts, Token and Token-2022). */
+export async function accountsForMints(connection, owner, mints) {
+  const { getAssociatedTokenAddressSync } = await import('@solana/spl-token');
+  const keys = []; for (const m of mints) { try { keys.push(new PublicKey(m)); } catch {} }
+  if (!keys.length) return [];
+  const minfo = await getMultiple(connection, keys);
+  const cand = [];
+  keys.forEach((k, i) => {
+    const pid = minfo[i]?.owner;
+    if (!pid || !(pid.equals(TOKEN_PROGRAM_ID) || pid.equals(TOKEN_2022_PROGRAM_ID))) return;
+    cand.push({ pid, addr: getAssociatedTokenAddressSync(k, owner, true, pid) });
+  });
+  const infos = await getMultiple(connection, cand.map(c => c.addr));
+  const out = [];
+  infos.forEach((info, i) => {
+    if (!info) return;
+    try { const acc = unpackAccount(cand[i].addr, info, cand[i].pid); if (acc.owner.equals(owner)) out.push({ programId: cand[i].pid, acc, lamports: info.lamports }); } catch {}
+  });
+  return out;
+}
 
 async function discoverTokenAccounts(connection, owner, onProgress, maxHistory) {
   const { getAssociatedTokenAddressSync } = await import('@solana/spl-token');

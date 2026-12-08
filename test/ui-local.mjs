@@ -32,7 +32,7 @@ page.on('console', m => { if (m.type() === 'error') console.log('PAGE ERR', m.te
 page.on('pageerror', e => console.log('PAGEERROR', e.message));
 await page.exposeFunction('__nodeSign', (pk, b64s) => b64s.map(b64 => { const tx = VersionedTransaction.deserialize(Buffer.from(b64, 'base64')); tx.sign([keys[pk]]); return Buffer.from(tx.serialize()).toString('base64'); }));
 await page.addInitScript(({ first, rpc }) => {
-  localStorage.setItem('rescuesol.rpc', rpc);
+  localStorage.setItem('rescuesol.rpc.v2', rpc);
   const ls = {}; let current = first; let connected = false;
   const b64 = (u8) => btoa(String.fromCharCode(...u8)); const unb64 = (s) => Uint8Array.from(atob(s), ch => ch.charCodeAt(0));
   const p = {
@@ -53,7 +53,7 @@ await page.goto(URL0);
 const shot = async (n) => page.screenshot({ path: `test/screens/${n}.png`, fullPage: true });
 await page.fill('#addr', victim.publicKey.toBase58());
 await page.click('[data-act=scan]');
-await page.waitForSelector('.status', { timeout: 30000 });
+await page.waitForSelector('.status', { timeout: 30000 }).catch(async e => { console.log('MAIN:', (await page.innerText('main')).slice(0, 600)); throw e; });
 await shot('1-scan');
 console.log('status:', await page.textContent('.status b'));
 await page.waitForSelector('.thumb img', { timeout: 20000 });

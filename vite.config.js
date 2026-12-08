@@ -22,6 +22,9 @@ export default defineConfig(({ command }) => ({
   build: { target: 'es2020', sourcemap: true, assetsInlineLimit: 0 },
   define: { 'process.env.NODE_DEBUG': 'false', __BUILD__: JSON.stringify(BUILD) },
   plugins: [{
+    name: 'version-json',
+    generateBundle() { this.emitFile({ type: 'asset', fileName: 'version.json', source: JSON.stringify({ build: BUILD }) }); },
+  }, {
     name: 'csp',
     transformIndexHtml(html) {
       return html.replace('<!--CSP-->', command === 'build' ? `<meta http-equiv="Content-Security-Policy" content="${CSP}">` : '');
