@@ -3,7 +3,7 @@
 // The COMPROMISED wallet only signs as the token-account authority.
 import {
   PublicKey, SystemProgram, ComputeBudgetProgram, TransactionMessage, VersionedTransaction,
-  NONCE_ACCOUNT_LENGTH, NonceAccount, Keypair, TransactionInstruction,
+  NONCE_ACCOUNT_LENGTH, NonceAccount, Keypair, TransactionInstruction, StakeProgram, StakeAuthorizationLayout,
 } from '@solana/web3.js';
 import {
   createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync,
@@ -45,7 +45,7 @@ export function createPnftTransferInstruction({ token, owner, destToken, destOwn
  * Create the per-token instruction groups.
  * opts: { scan, receiver, feePayer, closeAccounts (bool), select (Set of token-account addresses | null) }
  */
-export async function buildGroups(connection, { scan, receiver, feePayer, closeAccounts = true, select = null }) {
+export async function buildGroups(connection, { scan, receiver, feePayer, closeAccounts = true, select = null, stakeModes = {} }) {
   const owner = pk(scan.address), recv = pk(receiver), payer = pk(feePayer);
   const chosen = scan.items.filter(i => (select ? select.has(i.address) : true) && (i.canTransfer || (closeAccounts && i.canClose)));
   const atas = chosen.map(i => getAssociatedTokenAddressSync(pk(i.mint), recv, true, pk(i.programId)));
@@ -76,7 +76,50 @@ export async function buildGroups(connection, { scan, receiver, feePayer, closeA
     const closes = closeAccounts && it.canClose;
     if (closes) ixs.push(createCloseAccountInstruction(source, recv, owner, [], programId));
     if (!ixs.length) continue;
-    groups.push({ item: it, ixs, transfers, closes, ataExists: !!ataInfos[k], ataRent, recordRent, rentBack: closes ? it.lamports : 0, receiverAta: ata.toBase58() });
+    groups.push({ item: it, ixs, transfers, closes, moves: transfers || closes, ataExists: !!ataInfos[k], ataRent, recordRent, rentBack: closes ? it.lamports : 0, receiverAta: ata.toBase58() });
+  }
+  groups.push(...buildStakeGroups({ scan, receiver: recv, owner, select, stakeModes }));
+  return groups;
+}
+
+/**
+ * Staked SOL. Only the authority key (compromised wallet) signs; the safe wallet pays fees.
+ *  - authorize:  hand the staker and/or withdrawer authority to the receiver (stake keeps earning, nothing waits)
+ *  - deactivate: start unstaking; SOL becomes withdrawable after the epoch ends, run RescueSOL again then
+ *  - withdraw:   move all SOL of an inactive stake account to the receiver
+ */
+export function stakeActionOf(s, stakeModes = {}) {
+  const m = stakeModes[s.address] || s.defaultMode;
+  return m && s.can?.[m] ? m : null;
+}
+
+/** The service fee is charged once per session, and only when something is actually moved or handed over
+ *  (a deactivate-only run moves nothing yet, so it is free). */
+export function effectiveFee(groups, fee) { return fee && groups.some(g => g.moves) ? fee : null; }
+
+export function buildStakeGroups({ scan, receiver, owner, select = null, stakeModes = {} }) {
+  const recv = pk(receiver), me = pk(owner);
+  const groups = [];
+  for (const s of scan.stakes || []) {
+    if (select && !select.has(s.address)) continue;
+    const mode = stakeActionOf(s, stakeModes);
+    if (!mode) continue;
+    const stakePubkey = pk(s.address);
+    const ixs = [];
+    if (mode === 'deactivate') {
+      ixs.push(...StakeProgram.deactivate({ stakePubkey, authorizedPubkey: me }).instructions);
+    } else if (mode === 'withdraw') {
+      ixs.push(...StakeProgram.withdraw({ stakePubkey, authorizedPubkey: me, toPubkey: recv, lamports: s.lamports }).instructions);
+    } else if (mode === 'authorize') {
+      if (s.stakerMe) ixs.push(...StakeProgram.authorize({ stakePubkey, authorizedPubkey: me, newAuthorizedPubkey: recv, stakeAuthorizationType: StakeAuthorizationLayout.Staker }).instructions);
+      if (s.withdrawerMe && !s.locked) ixs.push(...StakeProgram.authorize({ stakePubkey, authorizedPubkey: me, newAuthorizedPubkey: recv, stakeAuthorizationType: StakeAuthorizationLayout.Withdrawer }).instructions);
+    }
+    if (!ixs.length) continue;
+    groups.push({
+      item: { kind: 'stake', address: s.address, mint: '', isNft: false, name: 'Stake', symbol: '', uiAmount: String(Number(s.lamports) / 1e9) },
+      ixs, transfers: false, closes: false, stakeAction: mode, moves: mode !== 'deactivate',
+      ataExists: true, ataRent: 0, recordRent: 0, rentBack: 0, stakeOut: mode === 'withdraw' ? s.lamports : 0, receiverAta: null,
+    });
   }
   return groups;
 }
@@ -112,10 +155,10 @@ export function packBatches({ groups, feePayer, authority, fee, useNonce }) {
   for (let i = 0; i < groups.length; i++) {
     const withFee = batches.length === 0 && !!fee;
     if (fits([...cur, i], withFee)) { cur.push(i); continue; }
-    if (cur.length === 0) throw new Error(`Token ${groups[i].item.mint} needs too many accounts for one transaction`);
+    if (cur.length === 0) throw new Error(`Item ${groups[i].item.mint || groups[i].item.address} needs too many accounts for one transaction`);
     batches.push({ groupIdx: cur, fee: withFee });
     cur = [i];
-    if (!fits(cur, false)) throw new Error(`Token ${groups[i].item.mint} needs too many accounts for one transaction`);
+    if (!fits(cur, false)) throw new Error(`Item ${groups[i].item.mint || groups[i].item.address} needs too many accounts for one transaction`);
   }
   if (cur.length || (batches.length === 0 && fee)) batches.push({ groupIdx: cur, fee: batches.length === 0 && !!fee });
   return batches;
@@ -160,8 +203,9 @@ export async function planTransactions(connection, { groups, feePayer, authority
   const priority = out.reduce((s, b) => s + Math.ceil((b.cuLimit * cuPrice) / 1e6), 0);
   const ataRent = groups.reduce((s, g) => s + (g.transfers && !g.ataExists ? g.ataRent : 0) + (g.recordRent || 0), 0);
   const rentBack = groups.reduce((s, g) => s + g.rentBack, 0);
+  const stakeOut = groups.reduce((s, g) => s + (g.stakeOut || 0), 0);
   const serviceFee = fee ? fee.lamports : 0;
-  return { batches: out, totals: { baseFees, priority, ataRent, rentBack, serviceFee, txCount: out.length } };
+  return { batches: out, totals: { baseFees, priority, ataRent, rentBack, stakeOut, serviceFee, txCount: out.length } };
 }
 
 export function finalTx({ batch, groups, feePayer, fee, nonce, blockhash, cuPrice }) {

@@ -24,12 +24,14 @@ function initialRpc() {
   } catch { return DEFAULT_RPC; }
 }
 const FEE = (() => { try { return FEE_ADDRESS && FEE_LAMPORTS > 0 ? { to: new PublicKey(FEE_ADDRESS).toBase58(), lamports: FEE_LAMPORTS } : null; } catch { return null; } })();
+// The service fee is only charged when something is actually moved / handed over (not for a deactivate-only run).
+const feeNow = () => !FEE ? null : S.plan ? (S.plan.totals.serviceFee > 0 ? FEE : null) : (S.session?.meta?.some(m => m.fee) ? FEE : null);
 const SKEY = 'rescuesol.session.v1';
 const S = {
   step: 1, rpc: initialRpc(), conn: null,
   compromised: '', scan: null, select: new Set(), closeAccounts: true, receiver: '',
   feePayer: null, feeWallet: null, useNonce: true, plan: null, groups: null, cuPrice: 0,
-  keys: {}, busy: '', error: '', notice: '', feeAck: !FEE,
+  stakeModes: {}, keys: {}, busy: '', error: '', notice: '', feeAck: !FEE,
   session: null, // { txs:[b64], meta:[], nonces:[], useNonce, lastValid, results:[], setupSig, cleanupSig, sent:[] }
 };
 const connFor = (url) => makeConnection(url === DEFAULT_RPC ? PUBLIC_FALLBACK_RPCS : [url]);
@@ -62,6 +64,7 @@ async function run(label, fn) {
 }
 function humanError(e) {
   const m = String(e?.message || e);
+  if (e?.logs?.some(l => /Stake1111.*failed: custom program error: 0x10/.test(l))) return t('stakeEpochBusy');
   if (/429|403|Too many requests|Access forbidden|Request blocked|personal token|All RPC endpoints/i.test(m)) return t('err.ratelimit');
   if (/User rejected|rejected the request|declined/i.test(m)) return t('err.rejected');
   if (/Failed to fetch|NetworkError/i.test(m)) return t('err.network');
@@ -97,7 +100,8 @@ async function doScan() {
     if (S.scan.partial && S.rpc !== DEFAULT_RPC) {
       try { const alt = await scanWallet(connFor(DEFAULT_RPC), addr, { extraMints: S.extraMints, onProgress: progress }); if (!alt.partial || alt.items.length > S.scan.items.length) { S.scan = alt; S.notice = t('rpcFellBack'); } } catch {}
     }
-    S.select = new Set(S.scan.items.filter(i => i.canTransfer || i.canClose).map(i => i.address));
+    S.stakeModes = {};
+    S.select = new Set([...S.scan.items.filter(i => i.canTransfer || i.canClose).map(i => i.address), ...(S.scan.stakes || []).filter(x => x.defaultMode).map(x => x.address)]);
     S.plan = null; S.session = null; saveSession();
   });
   // NFT pictures load in the background; the scan result is already usable
@@ -123,10 +127,11 @@ async function buildPlan() {
   await run(t('busy.build'), async () => {
     if (!S.scan || S.scan.address !== S.compromised) S.scan = await scanWallet(S.conn, S.compromised);
     const select = new Set([...S.select]);
-    S.groups = await B.buildGroups(S.conn, { scan: S.scan, receiver: S.receiver, feePayer: S.feePayer, closeAccounts: S.closeAccounts, select });
+    S.groups = await B.buildGroups(S.conn, { scan: S.scan, receiver: S.receiver, feePayer: S.feePayer, closeAccounts: S.closeAccounts, select, stakeModes: S.stakeModes });
     if (!S.groups.length) throw new Error(t('err.nothing'));
+    S.feeEff = B.effectiveFee(S.groups, FEE);
     S.cuPrice = await B.suggestPriorityFee(S.conn, S.groups.map(g => g.item.address));
-    S.plan = await B.planTransactions(S.conn, { groups: S.groups, feePayer: S.feePayer, authority: S.compromised, fee: FEE, useNonce: S.useNonce, cuPrice: S.cuPrice });
+    S.plan = await B.planTransactions(S.conn, { groups: S.groups, feePayer: S.feePayer, authority: S.compromised, fee: S.feeEff, useNonce: S.useNonce, cuPrice: S.cuPrice });
     S.nonceRent = S.useNonce ? await B.nonceRent(S.conn) : 0;
     await refreshFeeBalance();
     S.session = null; S.step = 4; saveSession();
@@ -135,7 +140,7 @@ async function buildPlan() {
 
 function txMeta() {
   return S.plan.batches.map((b, i) => ({
-    items: b.groupIdx.map(gi => { const g = S.groups[gi]; return { label: itemLabel(g.item), transfers: g.transfers, closes: g.closes }; }),
+    items: b.groupIdx.map(gi => { const g = S.groups[gi]; return { label: itemLabel(g.item), transfers: g.transfers, closes: g.closes, stake: g.stakeAction || null }; }),
     fee: b.fee, units: b.sim.units, cuLimit: b.cuLimit, n: i + 1,
   }));
 }
@@ -159,7 +164,7 @@ async function prepareFinal() {
   } else {
     const bh = await S.conn.getLatestBlockhash('confirmed'); blockhash = bh.blockhash; lastValid = bh.lastValidBlockHeight;
   }
-  const txs = S.plan.batches.map((batch, i) => B.finalTx({ batch, groups: S.groups, feePayer, fee: FEE, nonce: nonces?.[i] || null, blockhash, cuPrice: S.cuPrice }));
+  const txs = S.plan.batches.map((batch, i) => B.finalTx({ batch, groups: S.groups, feePayer, fee: S.feeEff, nonce: nonces?.[i] || null, blockhash, cuPrice: S.cuPrice }));
   const sims = [];
   for (const tx of txs) {
     const r = await B.simulate(S.conn, tx, { replace: !S.useNonce });
@@ -217,7 +222,7 @@ async function cleanupNonces() {
 }
 
 // ---------------------------------------------------------------- rendering
-function itemLabel(i) { return i.isNft ? `${i.name !== 'NFT' ? i.name : 'NFT'} ${short(i.mint)}` : `${i.uiAmount} ${i.symbol || short(i.mint)}`; }
+function itemLabel(i) { if (i.kind === 'stake') return `${t('stakeWord')} ${short(i.address)} (${i.uiAmount} SOL)`; return i.isNft ? `${i.name !== 'NFT' ? i.name : 'NFT'} ${short(i.mint)}` : `${i.uiAmount} ${i.symbol || short(i.mint)}`; }
 
 const connectedList = () => Object.entries(S.keys).filter(([, k]) => k);
 function headerWalletLabel() {
@@ -306,20 +311,39 @@ function itemRow(i) {
     <div class="amt">${i.isNft ? '1' : esc(i.uiAmount)}</div></label>`;
 }
 
+const SM = ['withdraw', 'authorize', 'deactivate'];
+function stakeRow(x) {
+  const modes = SM.filter(m => x.can[m]);
+  const mode = S.stakeModes[x.address] && x.can[S.stakeModes[x.address]] ? S.stakeModes[x.address] : x.defaultMode;
+  const tags = [`<span class="tag ${x.state === 'inactive' ? '' : 'ok'}">${t('st.' + x.state)}</span>`];
+  if (x.stakerMe && x.withdrawerMe) tags.push(`<span class="tag">${t('st.both')}</span>`);
+  else tags.push(`<span class="tag warn">${x.stakerMe ? t('st.stakerOnly') : t('st.withdrawerOnly')}</span>`);
+  if (x.locked) tags.push(`<span class="tag warn">${t('st.locked')}</span>`);
+  const hint = !modes.length ? t('st.none') : x.state === 'inactive' ? '' : x.state === 'deactivating' ? t('st.hintDeactivating') : t('st.hintActive');
+  return `<div class="item stake ${modes.length ? '' : 'disabled'}">
+    <input type="checkbox" data-sel="${esc(x.address)}" ${modes.length ? '' : 'disabled'} ${S.select.has(x.address) && modes.length ? 'checked' : ''}>
+    <div class="grow"><div class="iname">${t('stakeWord')} <span class="muted mono">${short(x.address)}</span></div>
+    <div class="tags">${tags.join('')}</div>
+    ${modes.length ? `<select data-smode="${esc(x.address)}" aria-label="${t('st.action')}">${modes.map(m => `<option value="${m}" ${m === mode ? 'selected' : ''}>${t('sm.' + m)}</option>`).join('')}</select>` : ''}
+    ${hint ? `<div class="muted small">${hint}</div>` : ''}</div>
+    <div class="amt">${sol(x.lamports)} SOL</div></div>`;
+}
+
 function step1() {
   const sc = S.scan;
   let res = '';
   if (sc) {
-    const movable = sc.items.filter(i => i.canTransfer || i.canClose);
+    const movable = [...sc.items.filter(i => i.canTransfer || i.canClose), ...(sc.stakes || []).filter(x => x.defaultMode)];
     res = `${walletBadge(sc.wallet)}
     ${sc.wallet.kind !== 'normal' && sc.wallet.lamports > 0 ? `<div class="note warn">${t('solLost', { sol: sol(sc.wallet.lamports) })}</div>` : ''}
     ${sc.wallet.kind === 'normal' ? `<div class="note">${t('normalHint')}</div>` : ''}
     ${sc.partial ? `<div class="note warn">${t('partialScan')}${sc.partialWhy ? `<div class="small muted mono">${esc(sc.partialWhy)}</div>` : ''}</div>` : ''}
     ${(() => {
       const nfts = sc.items.filter(i => i.isNft), toks = sc.items.filter(i => !i.isNft);
-      if (!sc.items.length) return `<h3>${t('assets')} (0)</h3><p class="muted">${t('noTokens')}</p>`;
+      const stk = sc.stakes?.length ? `<h3>${t('stakes')} (${sc.stakes.length})</h3><div class="items">${sc.stakes.map(stakeRow).join('')}</div><p class="small muted">${t('stakeNote')}</p>${sc.stakePartial ? `<div class="note warn small">${t('stakePartial')}</div>` : ''}` : (sc.stakePartial ? `<div class="note small">${t('stakePartial')}</div>` : '');
+      if (!sc.items.length) return `<h3>${t('assets')} (0)</h3><p class="muted">${t('noTokens')}</p>${stk}`;
       return `${toks.length ? `<h3>${t('assets')} (${toks.length})</h3><div class="items">${toks.map(itemRow).join('')}</div>` : ''}
-      ${nfts.length ? `<h3>${t('collectibles')} (${nfts.length})</h3><div class="items">${nfts.map(itemRow).join('')}</div><p class="small muted">${t('nftNote')}</p>` : ''}`;
+      ${nfts.length ? `<h3>${t('collectibles')} (${nfts.length})</h3><div class="items">${nfts.map(itemRow).join('')}</div><p class="small muted">${t('nftNote')}</p>` : ''}${stk}`;
     })()}
     <details class="addmint" ${sc.partial || !sc.items.length ? 'open' : ''}><summary>${t('addMintTitle')}</summary>
       <p class="small muted">${t('addMintBody')}</p>
@@ -372,10 +396,11 @@ function costs() {
    <tr><td>${t('c.network')} (${T.txCount} tx)</td><td>${sol(T.baseFees + T.priority)} SOL</td></tr>
    <tr><td>${t('c.ata')}</td><td>${sol(T.ataRent)} SOL</td></tr>
    ${S.useNonce ? `<tr><td>${t('c.nonce')}</td><td>${sol(nonceDep)} SOL</td></tr>` : ''}
-   <tr class="${FEE ? 'fee' : ''}"><td>${t('c.service')}</td><td>${FEE ? `${sol(FEE.lamports)} SOL` : t('c.noService')}</td></tr>
+   <tr class="${feeNow() ? 'fee' : ''}"><td>${t('c.service')}</td><td>${feeNow() ? `${sol(FEE.lamports)} SOL` : t('c.noService')}</td></tr>
    <tr class="total"><td>${t('c.total')}</td><td>${sol(need)} SOL</td></tr>
    <tr><td>${t('c.balance')}</td><td class="${enough ? 'okc' : 'badc'}">${sol(S.feeBalance ?? 0)} SOL</td></tr>
-   <tr><td>${t('c.back')}</td><td class="okc">+${sol(T.rentBack)} SOL</td></tr></table>
+   <tr><td>${t('c.back')}</td><td class="okc">+${sol(T.rentBack)} SOL</td></tr>
+   ${T.stakeOut ? `<tr><td>${t('c.stakeOut')}</td><td class="okc">+${sol(T.stakeOut)} SOL</td></tr>` : ''}</table>
    ${enough ? '' : `<div class="note bad">${t('err.lowBalance')}</div>`}`;
 }
 
@@ -406,16 +431,16 @@ function step4() {
   const txs = sess ? sess.txs.map(B.deserializeTx) : null;
   const feeSigned = txs ? txs.every(x => B.hasSigned(x, sess.feePayer)) : false;
   const authSigned = txs ? txs.every(x => B.hasSigned(x, sess.authority)) : false;
-  const ready = S.feeAck;
+  const ready = S.feeAck || !feeNow();
   return `<section class="card"><h2>${t('s4.title')}</h2>
   <p class="muted">${t('s4.body', { r: short(S.receiver) })}</p>
   ${meta.map((m, i) => `<div class="tx"><div class="txh"><b>${t('tx')} ${m.n}/${meta.length}</b>
      <span class="tag ${sims[i]?.ok ? 'ok' : 'bad'}">${sims[i]?.ok ? t('simOk', { cu: (sims[i].units || 0).toLocaleString() }) : t('simFail')}</span></div>
-     <ul>${m.items.map(it => `<li>${esc(it.label)} — ${it.transfers ? t('act.move') : ''}${it.transfers && it.closes ? ' + ' : ''}${it.closes ? t('act.closeShort') : ''}</li>`).join('')}
+     <ul>${m.items.map(it => `<li>${esc(it.label)} — ${it.stake ? t('sm.' + it.stake) : `${it.transfers ? t('act.move') : ''}${it.transfers && it.closes ? ' + ' : ''}${it.closes ? t('act.closeShort') : ''}`}</li>`).join('')}
      ${m.fee && FEE ? `<li class="fee">${t('feeLine', { sol: sol(FEE.lamports), to: short(FEE.to) })}</li>` : ''}</ul>
-     ${!sims[i]?.ok && sims[i]?.logs ? `<pre>${esc(sims[i].logs.slice(-8).join('\n'))}</pre>` : ''}</div>`).join('')}
+     ${!sims[i]?.ok && sims[i]?.logs ? `${sims[i].logs.some(l => /Stake1111.*failed: custom program error: 0x10/.test(l)) ? `<div class="note warn small">${t('stakeEpochBusy')}</div>` : ''}<pre>${esc(sims[i].logs.slice(-8).join('\n'))}</pre>` : ''}</div>`).join('')}
   ${costs()}
-  ${FEE ? `<label class="toggle"><input type="checkbox" data-act="feeAck" ${S.feeAck ? 'checked' : ''}> ${t('feeAck', { sol: sol(FEE.lamports) })}</label>` : ''}
+  ${feeNow() ? `<label class="toggle"><input type="checkbox" data-act="feeAck" ${S.feeAck ? 'checked' : ''}> ${t('feeAck', { sol: sol(FEE.lamports) })}</label>` : ''}
   <h3>${t('sigs')}</h3><p class="muted small">${t('sigs.body')}</p>
   ${ready ? `${signerRow('fee', sess?.feePayer || S.feePayer, feeSigned)}${signerRow('auth', sess?.authority || S.compromised, authSigned)}` : `<div class="note">${t('ackFirst')}</div>`}
   ${sess?.setupSig ? `<p class="small muted">${t('nonceReady')} <a href="${txLink(sess.setupSig)}" target="_blank" rel="noopener">Solscan ↗</a></p>` : ''}
@@ -433,6 +458,8 @@ function step5() {
   <p><a href="${accLink(sess.receiver)}" target="_blank" rel="noopener">${t('viewReceiver')} ↗</a></p>
   ${sess.useNonce && sess.nonces?.length ? (sess.cleanupSig ? `<div class="note ok">${t('refunded')} <a href="${txLink(sess.cleanupSig)}" target="_blank" rel="noopener">Solscan ↗</a></div>`
      : `<div class="note">${t('refundHint')}</div>${walletFor(sess.feePayer) ? `<button class="btn" data-act="refund">${t('refundBtn')}</button>` : `<p class="small muted">${t('sig.switch', { pk: short(sess.feePayer) })}</p>${walletButtons('fee')}`}`) : ''}
+  ${sess.meta?.some(m => m.items.some(it => it.stake === 'deactivate')) ? `<div class="note">${t('afterDeactivate')}</div>` : ''}
+  ${sess.meta?.some(m => m.items.some(it => it.stake === 'authorize')) ? `<div class="note">${t('afterAuthorize')}</div>` : ''}
   <div class="note">${t('after')}</div>
   <button class="btn ghost" data-act="reset">${t('newRecovery')}</button></section>`;
 }
@@ -495,6 +522,7 @@ document.addEventListener('click', (e) => {
 });
 document.addEventListener('change', (e) => {
   const el = e.target;
+  if (el.dataset.smode) { S.stakeModes[el.dataset.smode] = el.value; S.plan = null; render(); }
   if (el.dataset.sel) { el.checked ? S.select.add(el.dataset.sel) : S.select.delete(el.dataset.sel); render(); }
   if (el.dataset.act === 'closeToggle') { S.closeAccounts = el.checked; render(); }
   if (el.dataset.act === 'nonceToggle') { S.useNonce = el.checked; S.plan = null; saveSession(); render(); }

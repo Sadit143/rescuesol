@@ -1,7 +1,7 @@
 // Requires: solana-test-validator running, and `npm run build && npx vite preview --port 4173 --host 127.0.0.1`.
 // Headless UI test: mock Phantom (single app, two accounts, account switching) against a local validator.
 import { chromium } from 'playwright-core';
-import { Connection, Keypair, LAMPORTS_PER_SOL, SystemProgram, Transaction, PublicKey, sendAndConfirmTransaction, VersionedTransaction } from '@solana/web3.js';
+import { Connection, Keypair, LAMPORTS_PER_SOL, SystemProgram, Transaction, PublicKey, sendAndConfirmTransaction, VersionedTransaction, StakeProgram, Authorized, Lockup } from '@solana/web3.js';
 import { makeUmi, createNft } from './helpers/mpl.mjs';
 import { createMint, getOrCreateAssociatedTokenAccount, mintTo, TOKEN_PROGRAM_ID } from '@solana/spl-token';
 
@@ -9,13 +9,16 @@ const RPC = process.env.RPC || 'http://127.0.0.1:8999'; // validator with Token 
 const c = new Connection(RPC, 'confirmed');
 const MEMO = new PublicKey('MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr');
 const safe = Keypair.generate(), victim = Keypair.generate(), issuer = Keypair.generate(), receiver = Keypair.generate();
-for (const k of [safe, victim, issuer]) { const s = await c.requestAirdrop(k.publicKey, 2 * LAMPORTS_PER_SOL); await c.confirmTransaction(s); }
+for (const k of [safe, victim, issuer]) { const s = await c.requestAirdrop(k.publicKey, (k === victim ? 5 : 2) * LAMPORTS_PER_SOL); await c.confirmTransaction(s); }
 const usdc = await createMint(c, issuer, issuer.publicKey, null, 6);
 const a = await getOrCreateAssociatedTokenAccount(c, issuer, usdc, victim.publicKey);
 await mintTo(c, issuer, usdc, a.address, issuer, 102_630_000n);
 const { umi } = makeUmi(RPC, issuer);
 const nft = await createNft(umi, { owner: victim.publicKey, name: 'Sunrise #1', uri: 'https://nft.test/nft.json', standard: 'nft' });
 const pnft = await createNft(umi, { owner: victim.publicKey, name: 'Guarded #7', uri: 'https://nft.test/pnft.json', standard: 'pnft' });
+// two undelegated stake accounts: one to withdraw (default), one to hand over to the safe wallet
+const mkStake = async () => { const kp = Keypair.generate(); await sendAndConfirmTransaction(c, StakeProgram.createAccount({ fromPubkey: victim.publicKey, stakePubkey: kp.publicKey, authorized: new Authorized(victim.publicKey, victim.publicKey), lockup: Lockup.default, lamports: LAMPORTS_PER_SOL }), [victim, kp]); return kp.publicKey; };
+const stWithdraw = await mkStake(), stHand = await mkStake();
 await sendAndConfirmTransaction(c, new Transaction().add(SystemProgram.assign({ accountPubkey: victim.publicKey, programId: MEMO })), [victim]);
 console.log('victim', victim.publicKey.toBase58(), 'safe', safe.publicKey.toBase58(), 'receiver', receiver.publicKey.toBase58());
 
@@ -60,6 +63,9 @@ await page.waitForSelector('.thumb img', { timeout: 20000 });
 const coll = await page.$$eval('h3', h => h.map(x => x.textContent.trim()));
 console.log('sections:', coll);
 console.log('collectibles:', await page.$$eval('.item', els => els.filter(e => e.querySelector('.thumb')).map(e => e.querySelector('.iname').textContent.replace(/\s+/g, ' ').trim() + ' | tags: ' + [...e.querySelectorAll('.tag')].map(t => t.textContent).join(',') + ' | img=' + !!e.querySelector('.thumb img'))));
+console.log('stake rows:', await page.$$eval('.item.stake', els => els.map(e => e.textContent.replace(/\s+/g, ' ').trim().slice(0, 140))));
+await page.selectOption(`select[data-smode="${stHand.toBase58()}"]`, 'authorize');
+const recvBefore = await c.getBalance(receiver.publicKey);
 await page.click('[data-act=to2]');
 await page.fill('#recv', victim.publicKey.toBase58());
 console.log('same-addr warn:', await page.textContent('#recvcheck'));
@@ -99,6 +105,11 @@ const parsed = await c.getParsedTokenAccountsByOwner(receiver.publicKey, { progr
 console.log('receiver tokens', parsed.value.map(v => v.account.data.parsed.info.mint.slice(0, 6) + ':' + v.account.data.parsed.info.tokenAmount.uiAmountString));
 const got = (m) => parsed.value.some(v => v.account.data.parsed.info.mint === m.toBase58() && v.account.data.parsed.info.tokenAmount.uiAmountString === '1');
 console.log('UI RESULT', { usdc: parsed.value.some(v => v.account.data.parsed.info.tokenAmount.uiAmountString === '102.63'), nft: got(nft), pnft: got(pnft) });
+const hand = await c.getAccountInfo(stHand);
+const handAuth = hand && { staker: new PublicKey(hand.data.subarray(12, 44)).toBase58(), withdrawer: new PublicKey(hand.data.subarray(44, 76)).toBase58() };
+const stakeOk = (await c.getAccountInfo(stWithdraw)) === null && (await c.getBalance(receiver.publicKey)) - recvBefore >= LAMPORTS_PER_SOL && handAuth?.staker === receiver.publicKey.toBase58() && handAuth?.withdrawer === receiver.publicKey.toBase58();
+console.log('STAKE RESULT', { withdrawnAndClosed: (await c.getAccountInfo(stWithdraw)) === null, handedOver: handAuth });
+if (!stakeOk) { console.log('UI TEST FAILED (stake)'); process.exit(1); }
 if (!got(nft) || !got(pnft)) { console.log('UI TEST FAILED'); process.exit(1); }
 // Bangla toggle screenshot
 await page.click('[data-act=lang]'); await shot('7-bangla');

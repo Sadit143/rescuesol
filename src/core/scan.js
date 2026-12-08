@@ -1,5 +1,5 @@
 // Read-only inspection of a (possibly compromised) wallet.
-import { PublicKey, SystemProgram, NonceAccount, LAMPORTS_PER_SOL } from '@solana/web3.js';
+import { PublicKey, SystemProgram, NonceAccount, LAMPORTS_PER_SOL, StakeProgram } from '@solana/web3.js';
 import {
   TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, NATIVE_MINT,
   unpackAccount, unpackMint, getTransferFeeConfig, getTransferFeeAmount,
@@ -110,6 +110,8 @@ export async function scanWallet(connection, address, { onProgress = () => {}, m
 
   const tokenAccounts = [];
   let partial = false, partialWhy = '';
+  let histPromise = null;
+  const getHist = () => (histPromise ||= scanHistory(connection, owner, onProgress, maxHistory));
   try {
     const failed = [];
     for (const programId of [TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID]) {
@@ -131,7 +133,7 @@ export async function scanWallet(connection, address, { onProgress = () => {}, m
     if (!/blocked|forbidden|403|429|personal token|too many|api key|excluded|All RPC|fetch|network|timeout|abort|load failed|Internal|502|503|504/i.test(String(e?.message || e))) throw e;
     partial = true; partialWhy = connection.rescueDiag?.() || String(e?.message || e).slice(0, 120);
     const seen = new Set(tokenAccounts.map(t => t.acc.address.toBase58()));
-    for (const t of await discoverTokenAccounts(connection, owner, onProgress, maxHistory)) if (!seen.has(t.acc.address.toBase58())) tokenAccounts.push(t);
+    for (const t of await discoverTokenAccounts(connection, owner, await getHist())) if (!seen.has(t.acc.address.toBase58())) tokenAccounts.push(t);
   }
 
   // Tokens the user named by mint address (works on every RPC: only plain account reads are needed)
@@ -233,7 +235,18 @@ export async function scanWallet(connection, address, { onProgress = () => {}, m
 
   items.sort((a, b) => Number(b.canTransfer) - Number(a.canTransfer) || (b.amount > a.amount ? 1 : -1));
   const rentInTokenAccounts = items.filter(i => i.canClose).reduce((s, i) => s + i.lamports, 0);
-  return { address: owner.toBase58(), wallet, solDirectlyRecoverable, items, rentInTokenAccounts, partial, scannedAt: Date.now(), partialWhy, extraMints };
+  // staked SOL: accounts of the Stake program that this key controls (staker and/or withdrawer)
+  let stakeList = [], stakePartial = false;
+  try { stakeList = [...(await stakeAccountsByAuthority(connection, owner)).values()]; }
+  catch (e) {
+    if (!/blocked|forbidden|403|429|personal token|too many|api key|excluded|not available|All RPC|upgrade/i.test(String(e?.message || e))) throw e;
+    stakePartial = true;
+    try { stakeList = await discoverStakeAccounts(connection, await getHist()); } catch { stakeList = []; }
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  const stakes = stakeList.map(({ pubkey, account }) => parseStakeAccount(pubkey, account, owner, epochInfo.epoch ?? 0, nowSec)).filter(Boolean)
+    .sort((a, b) => (b.lamports > a.lamports ? 1 : -1));
+  return { address: owner.toBase58(), wallet, solDirectlyRecoverable, items, rentInTokenAccounts, partial, stakes, stakePartial, scannedAt: Date.now(), partialWhy, extraMints };
 }
 
 function unpackTokenMetadataSafe(mint) {
@@ -251,6 +264,59 @@ export function formatUnits(amount, decimals) {
   return frac ? `${whole}.${frac}` : whole.toString();
 }
 export const sol = (lamports) => (Number(lamports) / LAMPORTS_PER_SOL).toLocaleString('en-US', { maximumFractionDigits: 9 });
+
+// ---- staked SOL --------------------------------------------------------------------------------
+const U64_MAX = 18446744073709551615n;
+export const STAKE_PROGRAM_ID = StakeProgram.programId;
+
+/**
+ * Decode a stake account (StakeStateV2: 1 = Initialized, 2 = Stake) and work out which actions the OWNER key can take.
+ * Layout: u32 kind | Meta{ rent_reserve u64 @4, staker @12, withdrawer @44, lockup{ ts i64 @76, epoch u64 @84, custodian @92 } } |
+ *         Stake{ delegation{ voter @124, stake u64 @156, activation_epoch u64 @164, deactivation_epoch u64 @172 } ... }
+ */
+export function parseStakeAccount(address, info, owner, epoch, nowSec) {
+  const d = info.data;
+  if (!info.owner.equals(STAKE_PROGRAM_ID) || d.length < 124) return null;
+  const kind = d.readUInt32LE(0);
+  if (kind !== 1 && kind !== 2) return null;
+  const me = owner.toBase58();
+  const staker = new PublicKey(d.subarray(12, 44)).toBase58();
+  const withdrawer = new PublicKey(d.subarray(44, 76)).toBase58();
+  if (staker !== me && withdrawer !== me) return null;
+  const lockTs = d.readBigInt64LE(76), lockEpoch = d.readBigUInt64LE(84);
+  const custodian = new PublicKey(d.subarray(92, 124)).toBase58();
+  const locked = lockTs > BigInt(nowSec) || lockEpoch > BigInt(epoch);
+  let state = 'inactive', voter = null, delegated = 0n;
+  if (kind === 2 && d.length >= 180) {
+    voter = new PublicKey(d.subarray(124, 156)).toBase58();
+    delegated = d.readBigUInt64LE(156);
+    const act = d.readBigUInt64LE(164), deact = d.readBigUInt64LE(172);
+    const e = BigInt(epoch);
+    if (deact === U64_MAX) state = e <= act ? 'activating' : 'active';
+    else state = e > deact ? 'inactive' : 'deactivating';
+  }
+  const stakerMe = staker === me, withdrawerMe = withdrawer === me;
+  const can = {
+    deactivate: stakerMe && (state === 'active' || state === 'activating'),
+    withdraw: withdrawerMe && state === 'inactive' && !locked,
+    authorize: stakerMe || (withdrawerMe && !locked),
+  };
+  const defaultMode = can.withdraw ? 'withdraw' : can.authorize ? 'authorize' : can.deactivate ? 'deactivate' : null;
+  return {
+    address: address.toBase58(), kind: 'stake', state, voter, lamports: info.lamports, delegated, staker, withdrawer,
+    stakerMe, withdrawerMe, locked, lockEpoch: Number(lockEpoch), lockTs: Number(lockTs), custodian, can, defaultMode,
+  };
+}
+
+/** Accounts of the Stake program whose staker or withdrawer is `owner`. Needs getProgramAccounts (often blocked on free RPCs). */
+async function stakeAccountsByAuthority(connection, owner) {
+  const found = new Map();
+  for (const offset of [12, 44]) {
+    const res = await connection.getProgramAccounts(STAKE_PROGRAM_ID, { commitment: 'confirmed', filters: [{ dataSize: 200 }, { memcmp: { offset, bytes: owner.toBase58() } }] });
+    for (const { pubkey, account } of res) found.set(pubkey.toBase58(), { pubkey, account });
+  }
+  return found;
+}
 
 // ---- keyless fallback discovery -------------------------------------------------------------
 // Every token account a wallet owns was (almost always) created in a transaction that references
@@ -289,9 +355,11 @@ export async function accountsForMints(connection, owner, mints) {
   return out;
 }
 
-async function discoverTokenAccounts(connection, owner, onProgress, maxHistory) {
+/** Reads recent history once; yields candidate token accounts and stake accounts the wallet has touched. */
+async function scanHistory(connection, owner, onProgress, maxHistory) {
   const { getAssociatedTokenAddressSync } = await import('@solana/spl-token');
-  const cand = new Map(); // address -> programId (or null)
+  const cand = new Map(); // token account address -> programId (or null)
+  const stakeCand = new Set();
   for (const m of POPULAR_MINTS) for (const pid of [TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID]) {
     try { cand.set(getAssociatedTokenAddressSync(new PublicKey(m), owner, true, pid).toBase58(), null); } catch {}
   }
@@ -303,6 +371,7 @@ async function discoverTokenAccounts(connection, owner, onProgress, maxHistory) 
     if (page.length < 1000) break;
   }
   const me = owner.toBase58();
+  const stakeId = STAKE_PROGRAM_ID.toBase58();
   let done = 0;
   const worker = async (list) => {
     for (const sig of list) {
@@ -312,13 +381,25 @@ async function discoverTokenAccounts(connection, owner, onProgress, maxHistory) 
         for (const b of [...(tx?.meta?.preTokenBalances || []), ...(tx?.meta?.postTokenBalances || [])]) {
           if (b.owner === me && keys[b.accountIndex]) cand.set(keys[b.accountIndex], b.programId || null);
         }
+        const ixs = [...(tx?.transaction?.message?.instructions || []), ...(tx?.meta?.innerInstructions || []).flatMap(i => i.instructions)];
+        for (const ix of ixs) {
+          const info = ix.parsed?.info;
+          if (ix.programId?.toString() === stakeId) {
+            const a = info?.stakeAccount || ix.accounts?.[0]?.toString();
+            if (a) stakeCand.add(a.toString());
+          } else if (info?.owner === stakeId && info?.newAccount) stakeCand.add(info.newAccount); // system createAccount(WithSeed) owned by Stake
+        }
       } catch {}
       onProgress(++done, sigs.length);
     }
   };
   const lanes = 4; const parts = Array.from({ length: lanes }, (_, i) => sigs.filter((_, k) => k % lanes === i));
   await Promise.all(parts.map(worker));
-  const addrs = [...cand.keys()].map(a => new PublicKey(a));
+  return { cand, stakeCand };
+}
+
+async function discoverTokenAccounts(connection, owner, hist) {
+  const addrs = [...hist.cand.keys()].map(a => new PublicKey(a));
   const infos = await getMultiple(connection, addrs);
   const out = [];
   infos.forEach((info, i) => {
@@ -328,4 +409,10 @@ async function discoverTokenAccounts(connection, owner, onProgress, maxHistory) 
     try { const acc = unpackAccount(addrs[i], info, pid); if (acc.owner.equals(owner)) out.push({ programId: pid, acc, lamports: info.lamports }); } catch {}
   });
   return out;
+}
+
+async function discoverStakeAccounts(connection, hist) {
+  const addrs = [...hist.stakeCand].map(a => { try { return new PublicKey(a); } catch { return null; } }).filter(Boolean);
+  const infos = addrs.length ? await getMultiple(connection, addrs) : [];
+  return infos.map((account, i) => account && ({ pubkey: addrs[i], account })).filter(Boolean);
 }

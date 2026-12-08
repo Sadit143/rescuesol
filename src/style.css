@@ -65,3 +65,4 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:10px 16px 40p
 .thumb{width:56px;height:56px;border-radius:10px;background:#eef2f6;display:flex;align-items:center;justify-content:center;overflow:hidden;flex:none;font-size:22px}.thumb img{width:56px;height:56px;object-fit:cover}
 
 .addmint{margin:14px 0;padding:10px 12px;border:1px solid #d6e0ea;border-radius:10px;background:#fbfdff}.addmint summary{cursor:pointer;font-weight:600}
+.item.stake select{margin-top:6px;max-width:100%;padding:8px;border:1px solid #cbd5df;border-radius:8px;font:14px inherit;background:#fbfdff}

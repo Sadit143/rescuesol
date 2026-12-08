@@ -5,9 +5,10 @@ import * as B from '../../src/core/build.js';
 
 const walletSign = (vtx, kp) => { const copy = VersionedTransaction.deserialize(vtx.serialize()); copy.sign([kp]); return copy; };
 
-export async function recoverAll(c, { victim, safe, receiver, fee, useNonce = false, select = null, log = () => {} }) {
+export async function recoverAll(c, { victim, safe, receiver, fee, useNonce = false, select = null, stakeModes = {}, log = () => {} }) {
   const scan = await scanWallet(c, victim.publicKey.toBase58());
-  const groups = await B.buildGroups(c, { scan, receiver: receiver.publicKey.toBase58(), feePayer: safe.publicKey.toBase58(), closeAccounts: true, select });
+  const groups = await B.buildGroups(c, { scan, receiver: receiver.publicKey.toBase58(), feePayer: safe.publicKey.toBase58(), closeAccounts: true, select, stakeModes });
+  fee = B.effectiveFee(groups, fee);
   const cuPrice = 0;
   const plan = await B.planTransactions(c, { groups, feePayer: safe.publicKey.toBase58(), authority: scan.address, fee, useNonce, cuPrice });
   log(`  ${plan.batches.length} tx(s); sims: ${plan.batches.map(b => (b.sim.ok ? 'ok ' + b.sim.units + 'CU' : 'FAIL ' + JSON.stringify(b.sim.err))).join(', ')}`);
