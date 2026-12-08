@@ -1,6 +1,8 @@
 // Requires: solana-test-validator running, and `npm run build && npx vite preview --port 4173 --host 127.0.0.1`.
 // Headless UI test: mock Phantom (single app, two accounts, account switching) against a local validator.
 import { chromium } from 'playwright-core';
+import bs58 from 'bs58';
+import { TransactionMessage, TransactionInstruction } from '@solana/web3.js';
 import { Connection, Keypair, LAMPORTS_PER_SOL, SystemProgram, Transaction, PublicKey, sendAndConfirmTransaction, VersionedTransaction, StakeProgram, Authorized, Lockup } from '@solana/web3.js';
 import { makeUmi, createNft } from './helpers/mpl.mjs';
 import { createRegistry } from './helpers/sns.mjs';
@@ -59,9 +61,20 @@ await page.route('https://solana.twnodes.com/**', async r => {
 await page.route('https://nft.test/c.svg', r => r.fulfill({ contentType: 'image/svg+xml', body: svg('#16a34a') }));
 page.on('console', m => { if (m.type() === 'error') console.log('PAGE ERR', m.text()); });
 page.on('pageerror', e => console.log('PAGEERROR', e.message));
-await page.exposeFunction('__nodeSign', (pk, b64s) => b64s.map(b64 => { const tx = VersionedTransaction.deserialize(Buffer.from(b64, 'base64')); tx.sign([keys[pk]]); return Buffer.from(tx.serialize()).toString('base64'); }));
-await page.addInitScript(({ first, rpc, snsParent }) => {
-  localStorage.setItem('rescuesol.rpc.v2', rpc); localStorage.setItem('rescuesol.dev.snsParent', snsParent);
+// QUIRK=guard: like Phantom's Lighthouse, append a guard instruction when the wallet is the first to sign; guard-always: every time
+const QUIRK = process.env.QUIRK || '';
+await page.exposeFunction('__nodeSign', (pk, b64s) => b64s.map(b64 => {
+  let tx = VersionedTransaction.deserialize(Buffer.from(b64, 'base64'));
+  const unsigned = tx.signatures.every(sg => sg.every(b => b === 0));
+  if (QUIRK === 'guard-always' || (QUIRK === 'guard' && unsigned)) {
+    const m = TransactionMessage.decompile(tx.message);
+    m.instructions.push(new TransactionInstruction({ programId: MEMO, keys: [], data: Buffer.from('wallet-guard') }));
+    tx = new VersionedTransaction(m.compileToV0Message());
+  }
+  tx.sign([keys[pk]]); return Buffer.from(tx.serialize()).toString('base64');
+}));
+await page.addInitScript(({ first, rpc, snsParent, quirk }) => {
+  localStorage.setItem('rescuesol.rpc.v2', rpc); localStorage.setItem('rescuesol.dev.guardProgram', 'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr'); localStorage.setItem('rescuesol.dev.signTimeout', '2500'); localStorage.setItem('rescuesol.dev.snsParent', snsParent);
   const ls = {}; let current = first; let connected = false;
   const b64 = (u8) => btoa(String.fromCharCode(...u8)); const unb64 = (s) => Uint8Array.from(atob(s), ch => ch.charCodeAt(0));
   const p = {
@@ -70,12 +83,12 @@ await page.addInitScript(({ first, rpc, snsParent }) => {
     async connect() { connected = true; return { publicKey: this.publicKey }; },
     async disconnect() { connected = false; },
     on(e, cb) { (ls[e] ||= []).push(cb); },
-    async signTransaction(tx) { window.__signLog = (window.__signLog || []).concat(current); return unb64((await window.__nodeSign(current, [b64(tx.serialize())]))[0]); },
-    async signAllTransactions(txs) { window.__signLog = (window.__signLog || []).concat(current + 'x' + txs.length); return (await window.__nodeSign(current, txs.map(t => b64(t.serialize())))).map(unb64); },
+    async signTransaction(tx) { if (window.__quirk === 'hang') return new Promise(() => {}); if (window.__quirk === 'nothing') return undefined; if (window.__quirk === 'throw') throw { code: 4001 }; window.__signLog = (window.__signLog || []).concat(current); return unb64((await window.__nodeSign(current, [b64(tx.serialize())]))[0]); },
+    async signAllTransactions(txs) { if (window.__quirk === 'hang') return new Promise(() => {}); if (window.__quirk === 'nothing') return undefined; if (window.__quirk === 'throw') throw { code: 4001 }; window.__signLog = (window.__signLog || []).concat(current + 'x' + txs.length); return (await window.__nodeSign(current, txs.map(t => b64(t.serialize())))).map(unb64); },
   };
-  window.phantom = { solana: p };
+  window.phantom = { solana: p }; window.__quirk = quirk;
   window.__switch = (pk) => { current = pk; (ls.accountChanged || []).forEach(cb => cb({ toString: () => pk })); };
-}, { first: safe.publicKey.toBase58(), rpc: RPC, snsParent: tld.toBase58() });
+}, { first: safe.publicKey.toBase58(), rpc: RPC, snsParent: tld.toBase58(), quirk: QUIRK });
 
 if (process.env.BLOCK_PRICE) await page.route(/jup\.ag|coinbase|coingecko|kraken|binance/, r => r.abort('failed'));
 const URL0 = 'http://127.0.0.1:4173/rescuesol/';
@@ -125,6 +138,15 @@ const feeOk = /\$1\.00 \(≈ [\d.]+ SOL\)/.test(feeRow) && /\$1\.00 \(≈/.test(
 console.log('FEE UI', feeOk);
 if (!feeOk) { console.log('UI TEST FAILED (fee display)'); process.exit(1); }
 await page.locator('[data-act=feeAck]').check();
+if (['hang', 'nothing', 'throw'].includes(QUIRK)) {
+  await page.click('[data-act=sign][data-role=fee]');
+  await page.waitForSelector('.err-inline', { timeout: 20000 });
+  const msg = await page.textContent('.err-inline');
+  const vis = await page.$eval('.err-inline', el => { const r = el.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight + 5; });
+  console.log('QUIRK', QUIRK, 'error shown inline:', JSON.stringify(msg.trim().slice(0, 140)), 'in viewport:', vis);
+  const okMsg = { hang: /did not answer/, nothing: /returned nothing/, throw: /refused|rejected|failed to sign|4001/ }[QUIRK].test(msg);
+  await browser.close(); if (!okMsg) { console.log('UI TEST FAILED (quirk ' + QUIRK + ')'); process.exit(1); } console.log('QUIRK OK'); process.exit(0);
+}
 // pass 1: safe wallet signs (prepares nonce, partial-signs)
 await page.click('[data-act=sign][data-role=fee]');
 await page.waitForSelector('.signer.signed', { timeout: 60000 });
@@ -133,9 +155,21 @@ await shot('4-after-pass1');
 await page.reload();
 await page.waitForSelector('.signer.signed', { timeout: 20000 });
 // switch account inside the same wallet app to the compromised one
+if (process.env.LOCALKEY) {
+  await page.click('details.localkey summary');
+  await page.fill('#localKey', 'not a key');
+  await page.click('[data-act=signLocal]'); await page.waitForSelector('.err-inline'); await page.waitForSelector('.busy', { state: 'detached' });
+  console.log('bad key msg:', (await page.textContent('.err-inline')).trim().slice(0, 100));
+  await page.fill('#localKey', bs58.encode(Keypair.generate().secretKey));
+  await page.click('[data-act=signLocal]'); await page.waitForSelector('.err-inline:has-text("belongs to")'); await page.waitForSelector('.busy', { state: 'detached' });
+  await page.fill('#localKey', bs58.encode(victim.secretKey));
+  await page.click('[data-act=signLocal]');
+  console.log('localkey field cleared:', (await page.inputValue('#localKey').catch(() => '')) === '');
+} else {
 await page.evaluate((pk) => window.__switch(pk), victim.publicKey.toBase58());
 await page.waitForSelector('[data-act=sign][data-role=auth]:not([disabled])', { timeout: 10000 });
 await page.click('[data-act=sign][data-role=auth]');
+}
 await page.waitForSelector('text=Recovery complete', { timeout: 90000 });
 await shot('5-result');
 const links = await page.$$eval('a[href*="solscan.io/tx/"]', as => as.map(a => a.href));

@@ -80,3 +80,6 @@ ol.actions{list-style:none;padding:0;margin:8px 0}
 .act.urgent{border-color:#f0b4b4;background:#fff5f5}.act.todo{border-color:#f1dfa1;background:#fffaf0}
 .act .ai{flex:none}
 details.blocked{margin:10px 0}details.blocked ul{padding-left:18px}
+.localkey { margin-top: .6rem; }
+.localkey input { width: 100%; margin: .4rem 0; }
+.err-inline pre { white-space: pre-wrap; word-break: break-word; margin: 0; }

@@ -1,6 +1,6 @@
 import './polyfill.js';
 import './style.css';
-import { PublicKey } from '@solana/web3.js';
+import { PublicKey, Keypair } from '@solana/web3.js';
 import { makeConnection } from './core/rpc.js';
 import { PUBLIC_FALLBACK_RPCS } from './config.js';
 import { FEE_ADDRESS, FEE_USD, FEE_FALLBACK_LAMPORTS, DEFAULT_RPC, EXPLORER_TX, EXPLORER_ACCOUNT, REPO_URL } from './config.js';
@@ -75,6 +75,22 @@ async function run(label, fn) {
   S.busy = label; S.error = ''; render();
   try { await fn(); } catch (e) { console.error(e); S.error = humanError(e); }
   S.busy = ''; render();
+  if (S.error) setTimeout(() => document.querySelector('.err-inline, .err')?.scrollIntoView({ block: 'center', behavior: 'smooth' }), 50); // never leave a failure off-screen
+}
+const LOCAL = { kp: null }; // compromised key typed in by the user: memory only, never stored or sent anywhere
+const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+function b58decode(str) {
+  let n = 0n; for (const ch of str) { const v = B58.indexOf(ch); if (v < 0) throw new Error('bad'); n = n * 58n + BigInt(v); }
+  const out = []; while (n > 0n) { out.unshift(Number(n & 255n)); n >>= 8n; }
+  let z = 0; while (z < str.length && str[z] === '1') z++;
+  return Uint8Array.from([...new Array(z).fill(0), ...out]);
+}
+function parseSecret(text) {
+  const s = String(text || '').trim();
+  let bytes; try { bytes = s.startsWith('[') ? Uint8Array.from(JSON.parse(s)) : b58decode(s); } catch { throw new Error(t('err.badkey')); }
+  if (bytes.length === 64) return Keypair.fromSecretKey(bytes);
+  if (bytes.length === 32) return Keypair.fromSeed(bytes);
+  throw new Error(t('err.badkey'));
 }
 function humanError(e) {
   const m = String(e?.message || e);
@@ -110,6 +126,10 @@ function devSnsParent() {
 const dasUrls = () => [...new Set([...(S.rpc && S.rpc !== DEFAULT_RPC ? [S.rpc] : []), DEFAULT_RPC])];
 const CNFT_DEFAULT_MAX = 20;
 const cnftDefaults = (sc) => { const m = (sc.cnfts || []).filter(c => c.canTransfer); return m.length <= CNFT_DEFAULT_MAX ? m.map(c => c.address) : []; };
+
+// dev/test hook (localhost only): treat an extra program as a wallet "guard" program, like Phantom's Lighthouse
+try { const st = localStorage.getItem('rescuesol.dev.signTimeout'); if (st && /127\.0\.0\.1|localhost/.test(location.hostname)) W.setSignTimeout(Number(st)); } catch {}
+try { const g = localStorage.getItem('rescuesol.dev.guardProgram'); if (g && /127\.0\.0\.1|localhost/.test(location.hostname)) B.GUARD_PROGRAMS.add(g); } catch {}
 
 async function doScan() {
   const addr = $('#addr').value.trim();
@@ -182,12 +202,20 @@ async function prepareFinal() {
     const id = walletFor(feePayer); if (!id) throw new Error(t('err.needFeeWallet', { pk: short(feePayer) }));
     const rent = await B.nonceRent(S.conn);
     const bh = await S.conn.getLatestBlockhash('confirmed');
-    const { vtx, nonceKeypairs } = B.buildNonceSetupTx({ feePayer, count: S.plan.batches.length, rent, blockhash: bh.blockhash, cuPrice: S.cuPrice });
-    const sim = await B.simulate(S.conn, vtx, { replace: false });
-    if (!sim.ok) throw Object.assign(new Error(t('err.simFail') + ' ' + JSON.stringify(sim.err)), { logs: sim.logs });
-    const [ret] = await W.signAll(id, [vtx]);
-    B.mergeSignature(vtx, ret, feePayer);
-    setupSig = await B.sendWithRetries(S.conn, vtx, { lastValidBlockHeight: bh.lastValidBlockHeight });
+    // at most 3 nonce accounts per setup transaction (each adds a signature and two instructions; 5 do not fit the 1232-byte limit)
+    const total = S.plan.batches.length, setups = [];
+    for (let i = 0; i < total; i += 3) setups.push(B.buildNonceSetupTx({ feePayer, count: Math.min(3, total - i), rent, blockhash: bh.blockhash, cuPrice: S.cuPrice }));
+    const nonceKeypairs = setups.flatMap(x => x.nonceKeypairs);
+    for (const { vtx } of setups) {
+      const sim = await B.simulate(S.conn, vtx, { replace: false });
+      if (!sim.ok) throw Object.assign(new Error(t('err.simFail') + ' ' + JSON.stringify(sim.err)), { logs: sim.logs });
+    }
+    const returned = await W.signAll(id, setups.map(x => x.vtx));
+    for (let k = 0; k < setups.length; k++) {
+      const adopted = B.adoptSigned(setups[k].vtx, returned[k], feePayer, { resign: setups[k].nonceKeypairs });
+      const sg = await B.sendWithRetries(S.conn, adopted.tx, { lastValidBlockHeight: bh.lastValidBlockHeight });
+      if (!setupSig) setupSig = sg;
+    }
     for (let k = 0; k < 10; k++) { try { nonces = await B.fetchNonces(S.conn, nonceKeypairs.map(x => x.publicKey)); break; } catch { await new Promise(r => setTimeout(r, 1000)); } }
     if (!nonces) throw new Error('Nonce accounts not visible yet, try again');
   } else {
@@ -196,6 +224,7 @@ async function prepareFinal() {
   const txs = S.plan.batches.map((batch, i) => B.finalTx({ batch, groups: S.groups, feePayer, fee: S.feeEff, nonce: nonces?.[i] || null, blockhash, cuPrice: S.cuPrice }));
   const sims = [];
   for (const tx of txs) {
+    const size = B.txSize(tx); if (size > B.MAX_TX_HARD) throw new Error(`Internal: a transaction came out ${size} bytes (limit ${B.MAX_TX_HARD}). Please report this.`);
     const r = await B.simulate(S.conn, tx, { replace: !S.useNonce });
     sims.push({ ok: r.ok, units: r.units, err: r.err });
     if (!r.ok) throw Object.assign(new Error(t('err.simFail') + ' ' + JSON.stringify(r.err)), { logs: r.logs });
@@ -206,17 +235,37 @@ async function prepareFinal() {
 
 async function signAs(role) {
   await run(t('busy.sign'), async () => {
+    S.signInfo = '';
     if (!S.session) await prepareFinal();
     const pk = role === 'fee' ? S.session.feePayer : S.session.authority;
     const id = walletFor(pk);
     if (!id) throw new Error(role === 'fee' ? t('err.needFeeWallet', { pk: short(pk) }) : t('err.needAuthWallet', { pk: short(pk) }));
     const txs = S.session.txs.map(B.deserializeTx);
-    const todo = txs.filter(tx => !B.hasSigned(tx, pk));
+    const todo = txs.map((_, i) => i).filter(i => !B.hasSigned(txs[i], pk));
     if (todo.length) {
-      const returned = await W.signAll(id, todo);
-      todo.forEach((tx, i) => B.mergeSignature(tx, returned[i], pk));
+      const returned = await W.signAll(id, todo.map(i => txs[i]));
+      let guarded = false;
+      todo.forEach((i, k) => { const r = B.adoptSigned(txs[i], returned[k], pk, { resign: LOCAL.kp ? [LOCAL.kp] : [] }); txs[i] = r.tx; guarded = guarded || r.guarded; });
+      if (guarded) S.signInfo = t('sig.guarded');
     }
     S.session.txs = txs.map(B.serializeTx); saveSession();
+    if (txs.every(tx => B.missingSigners(tx).length === 0)) await sendAll();
+  });
+}
+
+/** The compromised key pasted by the user signs locally in this page (nothing is sent anywhere). */
+async function signLocal() {
+  const raw = document.querySelector('#localKey')?.value || ''; S.lkOpen = true;
+  await run(t('busy.sign'), async () => {
+    const kp = parseSecret(raw);
+    if (!S.session) await prepareFinal();
+    if (kp.publicKey.toBase58() !== S.session.authority) throw new Error(t('err.keyMismatch', { got: short(kp.publicKey.toBase58()), want: short(S.session.authority) }));
+    LOCAL.kp = kp;
+    const txs = S.session.txs.map(B.deserializeTx);
+    txs.forEach(tx => { if (!B.hasSigned(tx, S.session.authority)) tx.sign([kp]); });
+    S.session.txs = txs.map(B.serializeTx); saveSession();
+    const el = document.querySelector('#localKey'); if (el) el.value = ''; dropLocalKey = true;
+    S.signInfo = t('sig.localDone');
     if (txs.every(tx => B.missingSigners(tx).length === 0)) await sendAll();
   });
 }
@@ -243,9 +292,14 @@ async function cleanupNonces() {
     const id = walletFor(S.session.feePayer); if (!id) throw new Error(t('err.needFeeWallet', { pk: short(S.session.feePayer) }));
     const fresh = await B.fetchNonces(S.conn, S.session.nonces.map(n => n.pubkey));
     const bh = await S.conn.getLatestBlockhash('confirmed');
-    const tx = B.buildNonceCleanupTx({ feePayer: S.session.feePayer, nonces: fresh, blockhash: bh.blockhash });
-    const [ret] = await W.signAll(id, [tx]); B.mergeSignature(tx, ret, S.session.feePayer);
-    S.session.cleanupSig = await B.sendWithRetries(S.conn, tx, { lastValidBlockHeight: bh.lastValidBlockHeight });
+    const chunks = []; for (let i = 0; i < fresh.length; i += 8) chunks.push(fresh.slice(i, i + 8));
+    const txs = chunks.map(c => B.buildNonceCleanupTx({ feePayer: S.session.feePayer, nonces: c, blockhash: bh.blockhash }));
+    const returned = await W.signAll(id, txs);
+    for (let k = 0; k < txs.length; k++) {
+      const adopted = B.adoptSigned(txs[k], returned[k], S.session.feePayer);
+      const sg = await B.sendWithRetries(S.conn, adopted.tx, { lastValidBlockHeight: bh.lastValidBlockHeight });
+      S.session.cleanupSig ||= sg;
+    }
     saveSession();
   });
 }
@@ -518,7 +572,10 @@ function signerRow(role, pk, signed) {
    <div class="small ${id ? 'okc' : 'muted'}">${signed ? '✓ ' + t('sig.done') : id ? t('sig.ready', { w: W.WALLETS.find(w => w.id === id).name }) : t('sig.switch', { pk: short(pk) })}</div></div>
    ${signed ? '' : `<button class="btn ${id ? 'primary' : ''}" data-act="sign" data-role="${role}" ${id && !blocked ? '' : 'disabled'}>${t('sig.btn')}</button>`}</div>
    ${blocked && !signed ? `<div class="note small">${t('sig.feeFirst')}</div>` : ''}
-   ${signed || id || blocked ? '' : walletButtons(role === 'fee' ? 'fee' : 'auth')}`;
+   ${signed || id || blocked ? '' : walletButtons(role === 'fee' ? 'fee' : 'auth')}
+   ${role === 'auth' && !signed && !(S.useNonce && !S.session) ? `<details class="localkey" ${S.lkOpen ? 'open' : ''}><summary>${t('lk.title')}</summary><p class="small muted">${t('lk.body')}</p>
+     <input id="localKey" type="password" placeholder="${t('lk.ph')}" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off">
+     <button class="btn" data-act="signLocal">${t('lk.btn')}</button></details>` : ''}`;
 }
 
 function step4() {
@@ -540,7 +597,9 @@ function step4() {
   ${costs()}
   ${feeNow() ? `<label class="toggle"><input type="checkbox" data-act="feeAck" ${S.feeAck ? 'checked' : ''}> ${t('feeAck', { fee: feeText(feeNow()) })}</label>${feeNote(feeNow())}` : ''}
   <h3>${t('sigs')}</h3><p class="muted small">${t('sigs.body')}</p>
+  ${S.error ? `<div class="note bad err err-inline"><pre>${esc(S.error)}</pre></div>` : ''}${S.busy ? `<div class="busy"><span class="spin"></span>${esc(S.busy)}</div>` : ''}
   ${ready ? `${signerRow('fee', sess?.feePayer || S.feePayer, feeSigned)}${signerRow('auth', sess?.authority || S.compromised, authSigned)}` : `<div class="note">${t('ackFirst')}</div>`}
+  ${S.signInfo ? `<div class="note ok small">${esc(S.signInfo)}</div>` : ''}
   ${sess?.setupSig ? `<p class="small muted">${t('nonceReady')} <a href="${txLink(sess.setupSig)}" target="_blank" rel="noopener">Solscan ↗</a></p>` : ''}
   <div class="note warn small">${t('phantomWarn')}</div>
   <div class="row"><button class="btn ghost" data-act="back">${t('back')}</button><button class="btn ghost" data-act="reset">${t('startOver')}</button></div></section>`;
@@ -567,15 +626,20 @@ function howItWorks() {
   <h3>${t('faq.title')}</h3>${[1, 2, 3, 4, 5].map(n => `<details><summary>${t('faq.q' + n)}</summary><p>${t('faq.a' + n)}</p></details>`).join('')}</section>`;
 }
 
+let dropLocalKey = false; // set after the pasted key was used: the field must not be restored by the next render
 function render() {
   const steps = { 1: step1, 2: step2, 3: step3, 4: step4, 5: step5 };
+  // keep what the user typed (a wallet event or a background update re-renders the page)
+  const typed = {}; document.querySelectorAll('#app input[id]:not([type=checkbox])').forEach(el => { if (el.value && !(el.id === 'localKey' && dropLocalKey)) typed[el.id] = el.value; });
+  dropLocalKey = false;
   $('#app').innerHTML = `${header()}<main>${walletPanel()}${settings()}${stepper()}
    ${S.stale ? `<div class="note warn">${t('staleBuild')} <button class="btn" data-act="reload">${t('reloadNow')}</button></div>` : ''}
    ${S.notice ? `<div class="note">${esc(S.notice)}</div>` : ''}
-   ${S.error ? `<div class="note bad err"><pre>${esc(S.error)}</pre></div>` : ''}
-   ${S.busy ? `<div class="busy"><span class="spin"></span>${esc(S.busy)}</div>` : ''}
+   ${S.error && S.step !== 4 ? `<div class="note bad err"><pre>${esc(S.error)}</pre></div>` : ''}
+   ${S.busy && S.step !== 4 ? `<div class="busy"><span class="spin"></span>${esc(S.busy)}</div>` : ''}
    ${steps[S.step]()}${howItWorks()}</main>
    <footer><p>${t('footer.safe')}</p><p><a href="${REPO_URL}" target="_blank" rel="noopener">${t('footer.src')}</a> · ${t('footer.notrack')} · RPC: <span class="mono">${esc(new URL(S.rpc).host)}</span> · build <span class="mono">${typeof __BUILD__ === 'undefined' ? 'dev' : __BUILD__}</span></p><p class="by">by Sazid</p></footer>`;
+  for (const [id, v] of Object.entries(typed)) { const el = document.getElementById(id); if (el && !el.value) el.value = v; }
 }
 
 // ---------------------------------------------------------------- events
@@ -630,6 +694,7 @@ document.addEventListener('click', (e) => {
   if (a === 'connect') { S.showWalletPanel = false; connectWallet(el.dataset.w, el.dataset.role); }
   if (a === 'build') buildPlan();
   if (a === 'sign') signAs(el.dataset.role);
+  if (a === 'signLocal') signLocal();
   if (a === 'refund') cleanupNonces();
   if (a === 'reset') { if (confirm(t('confirmReset'))) resetAll(); }
 });

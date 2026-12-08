@@ -15,6 +15,7 @@
     "test:domains": "node test/domains-e2e.mjs",
     "test:cnft": "node test/cnft-e2e.mjs",
     "test:nonce": "node test/nonce-e2e.mjs",
+    "test:sign": "node test/sign-unit.mjs",
     "test:overview": "node test/overview-test.mjs"
   },
   "license": "MIT",

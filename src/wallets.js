@@ -1,6 +1,7 @@
 // Minimal injected-provider wallet layer (Phantom, Solflare, Backpack).
 // Works inside the wallets' in-app browsers on mobile and with browser extensions on desktop.
 import { PublicKey, VersionedTransaction } from '@solana/web3.js';
+import { toVtx } from './core/build.js';
 
 export const WALLETS = [
   { id: 'phantom', name: 'Phantom', get: () => (window.phantom?.solana?.isPhantom ? window.phantom.solana : (window.solana?.isPhantom ? window.solana : null)),
@@ -35,14 +36,30 @@ export async function eagerConnect() {
 
 export async function disconnect(id) { try { await WALLETS.find(x => x.id === id)?.get()?.disconnect?.(); } catch {} }
 
-/** Ask the wallet to sign; returns wallet-returned VersionedTransactions (signatures are merged by the caller). */
+let SIGN_TIMEOUT_MS = 180_000;
+export const setSignTimeout = (ms) => { SIGN_TIMEOUT_MS = ms; }; // tests only
+const withTimeout = (promise, ms, msg) => new Promise((res, rej) => { const t = setTimeout(() => rej(new Error(msg)), ms); Promise.resolve(promise).then(v => { clearTimeout(t); res(v); }, e => { clearTimeout(t); rej(e); }); });
+
+/** Ask the wallet to sign; returns wallet-returned VersionedTransactions (the caller adopts/merges the signatures).
+ *  Never silent: a wallet that never answers, answers with nothing or throws produces a readable error. */
 export async function signAll(id, txs) {
-  const p = WALLETS.find(x => x.id === id)?.get();
+  const w = WALLETS.find(x => x.id === id); const p = w?.get();
   if (!p) throw new Error('Wallet not available');
+  const waitMsg = `${w.name} did not answer the signature request within 3 minutes. Close the wallet sheet, reopen this page from the wallet's browser and try again.`;
   let out;
-  if (txs.length > 1 && p.signAllTransactions) out = await p.signAllTransactions(txs.map(copy));
-  else { out = []; for (const t of txs) out.push(await p.signTransaction(copy(t))); }
-  return out.map(t => (t instanceof VersionedTransaction ? t : VersionedTransaction.deserialize(t.serialize ? t.serialize() : t)));
+  try {
+    if (txs.length > 1 && p.signAllTransactions) out = await withTimeout(p.signAllTransactions(txs.map(copy)), SIGN_TIMEOUT_MS, waitMsg);
+    else if (typeof p.signTransaction === 'function') { out = []; for (const t of txs) out.push(await withTimeout(p.signTransaction(copy(t)), SIGN_TIMEOUT_MS, waitMsg)); }
+    else if (p.signAllTransactions) out = await withTimeout(p.signAllTransactions(txs.map(copy)), SIGN_TIMEOUT_MS, waitMsg);
+    else throw new Error(`${w.name} cannot sign transactions in this browser.`);
+  } catch (e) {
+    if (e instanceof Error && e.message) throw e;
+    throw new Error(`${w.name} refused or failed to sign: ${typeof e === 'string' ? e : JSON.stringify(e)}`);
+  }
+  if (out == null) throw new Error(`${w.name} returned nothing for the signature request. Please try again; if it keeps happening use the private-key option below.`);
+  if (!Array.isArray(out)) out = out && out.length !== undefined && typeof out !== 'string' ? Array.from(out) : [out];
+  if (out.length !== txs.length) throw new Error(`${w.name} returned ${out.length} signed transaction(s) instead of ${txs.length}.`);
+  return out.map(toVtx);
 }
 const copy = (t) => VersionedTransaction.deserialize(t.serialize());
 

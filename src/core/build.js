@@ -16,7 +16,9 @@ import {
 import { ed25519 } from '@noble/curves/ed25519';
 import { getMultiple, METADATA_PROGRAM_ID, metadataPda, editionPda, tokenRecordPda, TOKEN_RECORD_SIZE } from './scan.js';
 
-export const MAX_TX_BYTES = 1232;
+// 1232 is the network limit. Some wallets (Phantom's Lighthouse guard) append their own instructions when signing, so keep headroom.
+export const MAX_TX_HARD = 1232;
+export const MAX_TX_BYTES = MAX_TX_HARD - 160; // used when several items share a transaction; a single large item may use the full limit
 export const MAX_CU = 1_400_000;
 const DUMMY_BLOCKHASH = '11111111111111111111111111111111';
 
@@ -89,7 +91,7 @@ export async function buildGroups(connection, { scan, receiver, feePayer, closeA
   for (const g of await buildCnftGroups(connection, { scan, receiver: recv.toBase58(), owner: owner.toBase58(), payer: payer.toBase58(), select, das })) {
     try {
       const ixs = [...headerIxs({ nonce: { pubkey: Keypair.generate().publicKey, authority: payer.toBase58() }, cuLimit: MAX_CU, cuPrice: 1, fee: { to: payer.toBase58(), lamports: 1 }, feePayer: payer.toBase58() }), ...g.ixs];
-      if (txSize(compileTx({ feePayer: payer.toBase58(), blockhash: DUMMY_BLOCKHASH, instructions: ixs })) > MAX_TX_BYTES) throw new Error('too big');
+      if (txSize(compileTx({ feePayer: payer.toBase58(), blockhash: DUMMY_BLOCKHASH, instructions: ixs })) > MAX_TX_HARD) throw new Error('too big');
       groups.push(g);
     } catch { skipped.push(g.item.address); }
   }
@@ -165,7 +167,7 @@ export function packBatches({ groups, feePayer, authority, fee, useNonce }) {
   let cur = [];
   const fits = (idxs, withFee) => {
     const ixs = [...headerIxs({ nonce: fakeNonce, cuLimit: MAX_CU, cuPrice: 1, fee: withFee ? fee : null, feePayer }), ...idxs.flatMap(i => groups[i].ixs)];
-    try { return txSize(compileTx({ feePayer, blockhash: DUMMY_BLOCKHASH, instructions: ixs })) <= MAX_TX_BYTES; } catch { return false; }
+    try { return txSize(compileTx({ feePayer, blockhash: DUMMY_BLOCKHASH, instructions: ixs })) <= (idxs.length > 1 ? MAX_TX_BYTES : MAX_TX_HARD); } catch { return false; }
   };
   for (let i = 0; i < groups.length; i++) {
     const withFee = batches.length === 0 && !!fee;
@@ -291,6 +293,56 @@ export function mergeSignature(target, returned, pubkey) {
   if (!ed25519.verify(sig, a, pk(pubkey).toBytes())) throw new Error('Wallet returned an invalid signature');
   target.addSignature(pk(pubkey), sig);
   return target;
+}
+
+// Instructions a wallet is allowed to ADD to the transaction while signing (anti-drainer guards). Phantom appends Lighthouse ones.
+export const GUARD_PROGRAMS = new Set(['L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95']);
+const sameBytes = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+
+/** Turn whatever a wallet returned into a VersionedTransaction (object, bytes, base64, {signedTransaction}...). */
+export function toVtx(x) {
+  if (x == null) throw new Error('The wallet returned nothing for the signature request.');
+  if (x instanceof VersionedTransaction) return x;
+  if (typeof x === 'string') { const b = /^[A-Za-z0-9+/=]+$/.test(x) && x.length > 100 ? Buffer.from(x, 'base64') : null; if (b) return VersionedTransaction.deserialize(b); throw new Error('The wallet returned an unexpected text answer.'); }
+  if (x instanceof Uint8Array || Array.isArray(x)) return VersionedTransaction.deserialize(Uint8Array.from(x));
+  if (x.signedTransaction) return toVtx(x.signedTransaction);
+  if (x.transaction) return toVtx(x.transaction);
+  if (typeof x.serialize === 'function') return VersionedTransaction.deserialize(x.serialize({ requireAllSignatures: false, verifySignatures: false }));
+  throw new Error('The wallet returned an unknown answer type: ' + Object.prototype.toString.call(x));
+}
+
+/**
+ * Take the signature for `pubkey` from the wallet's answer. If the wallet only ADDED guard instructions (Phantom does this to a
+ * transaction nobody has signed yet), the returned transaction becomes the new base and `changed` is true: signatures made earlier by
+ * OTHER keys are then invalid. `resign` (local keypairs, memory only) are used to refresh those.
+ * Returns { tx, guarded }. Throws if anything else was changed.
+ */
+export function adoptSigned(target, returned, pubkey, { resign = [] } = {}) {
+  const ret = toVtx(returned);
+  const a = target.message.serialize(), b = ret.message.serialize();
+  let base = target, guarded = false;
+  if (!sameBytes(a, b)) {
+    if (target.message.addressTableLookups?.length || ret.message.addressTableLookups?.length) throw new Error('The wallet modified the transaction while signing. Refusing to continue.');
+    const A = TransactionMessage.decompile(target.message), R = TransactionMessage.decompile(ret.message);
+    const strip = R.instructions.filter(ix => !GUARD_PROGRAMS.has(ix.programId.toBase58()));
+    const eq = A.payerKey.equals(R.payerKey) && A.recentBlockhash === R.recentBlockhash && strip.length === A.instructions.length &&
+      strip.every((ix, i) => { const o = A.instructions[i]; return ix.programId.equals(o.programId) && sameBytes(ix.data, o.data) && ix.keys.length === o.keys.length && ix.keys.every((k, j) => k.pubkey.equals(o.keys[j].pubkey) && k.isSigner === o.keys[j].isSigner); });
+    if (!eq) throw new Error('The wallet modified the transaction while signing (more than its own safety guard). Refusing to continue: the other signature would become invalid.');
+    guarded = true;
+    base = new VersionedTransaction(ret.message);
+    // keep signatures that are still valid for the new message (none, unless identical), then re-apply the ones we can recreate
+    for (const kp of resign) { try { base.sign([kp]); } catch {} }
+    // an already-collected signature from a key we cannot recreate is now void
+    const keys = target.message.staticAccountKeys.slice(0, target.message.header.numRequiredSignatures);
+    const voided = keys.filter(k => !k.equals(pk(pubkey)) && hasSigned(target, k) && !resign.some(kp => kp.publicKey.equals(k)));
+    if (voided.length) throw Object.assign(new Error('The wallet added its own safety instructions after another signature was made, which voids that signature. Start the signing again (the compromised key can sign first through the private-key option).'), { voided: voided.map(k => k.toBase58()) });
+  }
+  const i = signerIndex(ret, pubkey);
+  if (i < 0) throw new Error('This wallet is not a signer of the transaction');
+  const sig = ret.signatures[i];
+  if (!sig || !sig.some(x => x) || !ed25519.verify(sig, b, pk(pubkey).toBytes())) throw new Error('The wallet did not return a valid signature for this account.');
+  base.addSignature(pk(pubkey), sig);
+  return { tx: base, guarded };
 }
 
 export function signatureOf(vtx) {
