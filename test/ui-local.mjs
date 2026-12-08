@@ -5,6 +5,7 @@ import { Connection, Keypair, LAMPORTS_PER_SOL, SystemProgram, Transaction, Publ
 import { makeUmi, createNft } from './helpers/mpl.mjs';
 import { createRegistry } from './helpers/sns.mjs';
 import { parseNameHeader, domainKey } from '../src/core/domains.js';
+import { cnftEnv } from './helpers/cnftdas.mjs';
 import { createMint, getOrCreateAssociatedTokenAccount, mintTo, TOKEN_PROGRAM_ID } from '@solana/spl-token';
 
 const RPC = process.env.RPC || 'http://127.0.0.1:8999'; // validator with Token Metadata loaded (see test/nft-e2e.mjs)
@@ -18,6 +19,11 @@ await mintTo(c, issuer, usdc, a.address, issuer, 102_630_000n);
 const { umi } = makeUmi(RPC, issuer);
 const nft = await createNft(umi, { owner: victim.publicKey, name: 'Sunrise #1', uri: 'https://nft.test/nft.json', standard: 'nft' });
 const pnft = await createNft(umi, { owner: victim.publicKey, name: 'Guarded #7', uri: 'https://nft.test/pnft.json', standard: 'pnft' });
+// two compressed NFTs (Bubblegum V1) for the victim and one foreign; DAS is mocked in the browser (route below)
+const cenv = cnftEnv(RPC, issuer);
+const cTree = await cenv.makeTree(14, 64, 0);
+const cn1 = await cenv.mint(cTree, victim.publicKey, 'Cloud #1'), cn2 = await cenv.mint(cTree, victim.publicKey, 'Cloud #2');
+const cnForeign = await cenv.mint(cTree, Keypair.generate().publicKey, 'Not mine');
 // a .sol-style domain under a local parent registry (the page honours a dev parent override on localhost only)
 const tldOwner = Keypair.generate();
 const tld = await createRegistry(c, { payer: issuer, name: 'tld' + Math.random().toString(36).slice(2, 8), owner: tldOwner.publicKey });
@@ -38,6 +44,14 @@ await page.route('https://nft.test/**', r => {
   if (u.endsWith('.json')) return r.fulfill({ contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: JSON.stringify({ name: 'x', image: u.replace('.json', '.svg') }) });
   return r.fulfill({ contentType: 'image/svg+xml', body: svg(u.includes('pnft') ? '#e11d48' : '#2563eb') });
 });
+await page.route('https://solana.twnodes.com/**', async r => {
+  const h = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': 'POST, OPTIONS' };
+  if (r.request().method() === 'OPTIONS') return r.fulfill({ status: 204, headers: h });
+  const body = JSON.parse(r.request().postData() || '{}');
+  try { return r.fulfill({ contentType: 'application/json', headers: h, body: JSON.stringify({ jsonrpc: '2.0', id: body.id, result: cenv.handle(body.method, body.params) }) }); }
+  catch (e) { return r.fulfill({ contentType: 'application/json', headers: h, body: JSON.stringify({ jsonrpc: '2.0', id: body.id, error: { code: -32601, message: e.message } }) }); }
+});
+await page.route('https://nft.test/c.svg', r => r.fulfill({ contentType: 'image/svg+xml', body: svg('#16a34a') }));
 page.on('console', m => { if (m.type() === 'error') console.log('PAGE ERR', m.text()); });
 page.on('pageerror', e => console.log('PAGEERROR', e.message));
 await page.exposeFunction('__nodeSign', (pk, b64s) => b64s.map(b64 => { const tx = VersionedTransaction.deserialize(Buffer.from(b64, 'base64')); tx.sign([keys[pk]]); return Buffer.from(tx.serialize()).toString('base64'); }));
@@ -72,7 +86,7 @@ const tiles = await page.$$eval('.tile', els => els.map(e => e.textContent.repla
 const acts = await page.$$eval('.act', els => els.map(e => e.className.replace('act ', '') + ': ' + e.textContent.replace(/\s+/g, ' ').trim().slice(0, 90)));
 console.log('OVERVIEW tiles', tiles); console.log('OVERVIEW actions', acts);
 await shot('1a-overview');
-const ovOk = tiles.length === 6 && /^1\D/.test(tiles[0]) && /^2\D/.test(tiles[1]) && /^2\D/.test(tiles[2]) && /^1\D/.test(tiles[3]) && acts[0].startsWith('urgent: ') && acts.some(a => /stuck/i.test(a)) && acts.some(a => /service fee of \$1\.00/.test(a));
+const ovOk = tiles.length === 7 && /^1\D/.test(tiles[0]) && /^2\D/.test(tiles[1]) && /^2\D/.test(tiles[2]) && /^1\D/.test(tiles[3]) && /^2\D/.test(tiles[4]) && acts[0].startsWith('urgent: ') && acts.some(a => /stuck/i.test(a)) && acts.some(a => /service fee of \$1\.00/.test(a));
 console.log('OVERVIEW OK', ovOk);
 if (!ovOk) { console.log('UI TEST FAILED (overview)'); process.exit(1); }
 await page.click('[data-tab=details]');
@@ -81,6 +95,7 @@ const coll = await page.$$eval('h3', h => h.map(x => x.textContent.trim()));
 console.log('sections:', coll);
 console.log('collectibles:', await page.$$eval('.item', els => els.filter(e => e.querySelector('.thumb')).map(e => e.querySelector('.iname').textContent.replace(/\s+/g, ' ').trim() + ' | tags: ' + [...e.querySelectorAll('.tag')].map(t => t.textContent).join(',') + ' | img=' + !!e.querySelector('.thumb img'))));
 console.log('domain rows:', await page.$$eval('.item', els => els.filter(e => e.querySelector('.tag')?.textContent === '.sol').map(e => e.textContent.replace(/\s+/g, ' ').trim().slice(0, 100))));
+console.log('cnft rows:', await page.$$eval('.item', els => els.filter(e => e.querySelector('.tag')?.textContent.startsWith('cNFT')).map(e => e.textContent.replace(/\s+/g, ' ').trim().slice(0, 90))));
 console.log('stake rows:', await page.$$eval('.item.stake', els => els.map(e => e.textContent.replace(/\s+/g, ' ').trim().slice(0, 140))));
 await page.selectOption(`select[data-smode="${stHand.toBase58()}"]`, 'authorize');
 const recvBefore = await c.getBalance(receiver.publicKey);
@@ -137,6 +152,9 @@ console.log('STAKE RESULT', { withdrawnAndClosed: (await c.getAccountInfo(stWith
 const domOwner = parseNameHeader((await c.getAccountInfo(domAcc)).data).owner.toBase58();
 console.log('DOMAIN RESULT', { movedToReceiver: domOwner === receiver.publicKey.toBase58() });
 if (domOwner !== receiver.publicKey.toBase58()) { console.log('UI TEST FAILED (domain)'); process.exit(1); }
+const cnftMoved = (await cenv.rootOn(cTree)) === cenv.expectedRoot(cTree, new Set([cn1.id, cn2.id]), receiver.publicKey);
+console.log('CNFT RESULT', { bothMovedForeignUntouched: cnftMoved });
+if (!cnftMoved) { console.log('UI TEST FAILED (cnft)'); process.exit(1); }
 if (!stakeOk) { console.log('UI TEST FAILED (stake)'); process.exit(1); }
 if (!got(nft) || !got(pnft)) { console.log('UI TEST FAILED'); process.exit(1); }
 // Bangla toggle screenshot

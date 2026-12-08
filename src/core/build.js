@@ -6,6 +6,7 @@ import {
   NONCE_ACCOUNT_LENGTH, NonceAccount, Keypair, TransactionInstruction, StakeProgram, StakeAuthorizationLayout,
 } from '@solana/web3.js';
 import { buildDomainGroups } from './domains.js';
+import { buildCnftGroups } from './cnft.js';
 import {
   createAssociatedTokenAccountIdempotentInstruction, getAssociatedTokenAddressSync,
   createTransferCheckedInstruction, createCloseAccountInstruction,
@@ -46,7 +47,7 @@ export function createPnftTransferInstruction({ token, owner, destToken, destOwn
  * Create the per-token instruction groups.
  * opts: { scan, receiver, feePayer, closeAccounts (bool), select (Set of token-account addresses | null) }
  */
-export async function buildGroups(connection, { scan, receiver, feePayer, closeAccounts = true, select = null, stakeModes = {} }) {
+export async function buildGroups(connection, { scan, receiver, feePayer, closeAccounts = true, select = null, stakeModes = {}, das = null }) {
   const owner = pk(scan.address), recv = pk(receiver), payer = pk(feePayer);
   const chosen = scan.items.filter(i => (select ? select.has(i.address) : true) && (i.canTransfer || (closeAccounts && i.canClose)));
   const atas = chosen.map(i => getAssociatedTokenAddressSync(pk(i.mint), recv, true, pk(i.programId)));
@@ -81,6 +82,16 @@ export async function buildGroups(connection, { scan, receiver, feePayer, closeA
   }
   groups.push(...buildStakeGroups({ scan, receiver: recv, owner, select, stakeModes }));
   groups.push(...buildDomainGroups({ scan, receiver: recv, owner, select }));
+  // compressed NFTs: each needs a Merkle proof; a transaction too large for its proof (deep tree without canopy) is skipped and reported
+  const skipped = [];
+  for (const g of await buildCnftGroups(connection, { scan, receiver: recv.toBase58(), owner: owner.toBase58(), payer: payer.toBase58(), select, das })) {
+    try {
+      const ixs = [...headerIxs({ nonce: { pubkey: Keypair.generate().publicKey, authority: payer.toBase58() }, cuLimit: MAX_CU, cuPrice: 1, fee: { to: payer.toBase58(), lamports: 1 }, feePayer: payer.toBase58() }), ...g.ixs];
+      if (txSize(compileTx({ feePayer: payer.toBase58(), blockhash: DUMMY_BLOCKHASH, instructions: ixs })) > MAX_TX_BYTES) throw new Error('too big');
+      groups.push(g);
+    } catch { skipped.push(g.item.address); }
+  }
+  groups.skipped = skipped;
   return groups;
 }
 

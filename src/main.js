@@ -9,6 +9,7 @@ import { getSolUsd, usdToLamports } from './core/price.js';
 import { buildOverview } from './core/overview.js';
 import { loadNftImages } from './core/nftmeta.js';
 import * as B from './core/build.js';
+import { makeDas } from './core/cnft.js';
 import * as W from './wallets.js';
 import { t, setLang, getLang } from './i18n.js';
 
@@ -105,6 +106,11 @@ function devSnsParent() {
   try { const v = localStorage.getItem('rescuesol.dev.snsParent'); return v && /127\.0\.0\.1|localhost/.test(S.rpc) ? new PublicKey(v) : undefined; } catch { return undefined; }
 }
 
+// Compressed NFTs need a DAS indexer: the user's own RPC first (e.g. Helius), then the free public one.
+const dasUrls = () => [...new Set([...(S.rpc && S.rpc !== DEFAULT_RPC ? [S.rpc] : []), DEFAULT_RPC])];
+const CNFT_DEFAULT_MAX = 20;
+const cnftDefaults = (sc) => { const m = (sc.cnfts || []).filter(c => c.canTransfer); return m.length <= CNFT_DEFAULT_MAX ? m.map(c => c.address) : []; };
+
 async function doScan() {
   const addr = $('#addr').value.trim();
   if (!isValidAddress(addr)) { S.error = t('err.badaddr'); return render(); }
@@ -114,14 +120,14 @@ async function doScan() {
     if (S.compromised !== S.mintsFor) { S.extraMints = []; S.mintsFor = addr; }
     const progress = (d, n) => { S.busy = t('busy.history', { d, n }); const el = document.querySelector('.busy'); if (el) el.lastChild.textContent = S.busy; };
     if (addr !== S.domainsFor) { S.extraDomains = []; S.domainsFor = addr; }
-    const scanOpts = { extraMints: S.extraMints, extraDomains: S.extraDomains, snsParent: devSnsParent(), onProgress: progress };
+    const scanOpts = { extraMints: S.extraMints, extraDomains: S.extraDomains, snsParent: devSnsParent(), dasUrls: dasUrls(), onProgress: progress };
     S.scan = await scanWallet(S.conn, addr, scanOpts);
     // A custom RPC that cannot list token accounts must not hide them: retry once through the public chain.
     if (S.scan.partial && S.rpc !== DEFAULT_RPC) {
       try { const alt = await scanWallet(connFor(DEFAULT_RPC), addr, scanOpts); if (!alt.partial || alt.items.length > S.scan.items.length) { S.scan = alt; S.notice = t('rpcFellBack'); } } catch {}
     }
     S.stakeModes = {}; S.tab = 'overview';
-    S.select = new Set([...S.scan.items.filter(i => i.canTransfer || i.canClose).map(i => i.address), ...(S.scan.stakes || []).filter(x => x.defaultMode).map(x => x.address), ...(S.scan.domains || []).filter(d => d.canTransfer).map(d => d.address)]);
+    S.select = new Set([...S.scan.items.filter(i => i.canTransfer || i.canClose).map(i => i.address), ...(S.scan.stakes || []).filter(x => x.defaultMode).map(x => x.address), ...(S.scan.domains || []).filter(d => d.canTransfer).map(d => d.address), ...cnftDefaults(S.scan)]);
     S.plan = null; S.session = null; saveSession();
   });
   // NFT pictures load in the background; the scan result is already usable
@@ -147,7 +153,8 @@ async function buildPlan() {
   await run(t('busy.build'), async () => {
     if (!S.scan || S.scan.address !== S.compromised) S.scan = await scanWallet(S.conn, S.compromised);
     const select = new Set([...S.select]);
-    S.groups = await B.buildGroups(S.conn, { scan: S.scan, receiver: S.receiver, feePayer: S.feePayer, closeAccounts: S.closeAccounts, select, stakeModes: S.stakeModes });
+    S.groups = await B.buildGroups(S.conn, { scan: S.scan, receiver: S.receiver, feePayer: S.feePayer, closeAccounts: S.closeAccounts, select, stakeModes: S.stakeModes, das: makeDas(dasUrls()) });
+    S.skippedCnfts = S.groups.skipped || [];
     if (!S.groups.length) throw new Error(t('err.nothing'));
     await refreshFee();
     S.feeEff = B.effectiveFee(S.groups, FEE);
@@ -162,7 +169,7 @@ async function buildPlan() {
 
 function txMeta() {
   return S.plan.batches.map((b, i) => ({
-    items: b.groupIdx.map(gi => { const g = S.groups[gi]; return { label: itemLabel(g.item), transfers: g.transfers, closes: g.closes, stake: g.stakeAction || null, domain: !!g.domainTransfer }; }),
+    items: b.groupIdx.map(gi => { const g = S.groups[gi]; return { label: itemLabel(g.item), transfers: g.transfers, closes: g.closes, stake: g.stakeAction || null, domain: !!g.domainTransfer, cnft: !!g.cnftTransfer }; }),
     fee: b.fee, units: b.sim.units, cuLimit: b.cuLimit, n: i + 1,
   }));
 }
@@ -244,7 +251,7 @@ async function cleanupNonces() {
 }
 
 // ---------------------------------------------------------------- rendering
-function itemLabel(i) { if (i.kind === 'domain') return `${t('domainWord')} ${i.name}`; if (i.kind === 'stake') return `${t('stakeWord')} ${short(i.address)} (${i.uiAmount} SOL)`; return i.isNft ? `${i.name !== 'NFT' ? i.name : 'NFT'} ${short(i.mint)}` : `${i.uiAmount} ${i.symbol || short(i.mint)}`; }
+function itemLabel(i) { if (i.kind === 'cnft') return `${i.name} (cNFT ${short(i.address)})`; if (i.kind === 'domain') return `${t('domainWord')} ${i.name}`; if (i.kind === 'stake') return `${t('stakeWord')} ${short(i.address)} (${i.uiAmount} SOL)`; return i.isNft ? `${i.name !== 'NFT' ? i.name : 'NFT'} ${short(i.mint)}` : `${i.uiAmount} ${i.symbol || short(i.mint)}`; }
 
 const connectedList = () => Object.entries(S.keys).filter(([, k]) => k);
 function headerWalletLabel() {
@@ -333,6 +340,15 @@ function itemRow(i) {
     <div class="amt">${i.isNft ? '1' : esc(i.uiAmount)}</div></label>`;
 }
 
+function cnftRow(x) {
+  const ok = x.canTransfer;
+  return `<label class="item ${ok ? '' : 'disabled'}"><input type="checkbox" data-sel="${esc(x.address)}" ${ok ? '' : 'disabled'} ${S.select.has(x.address) && ok ? 'checked' : ''}>
+    <div class="thumb">${x.image ? `<img src="${esc(x.image)}" alt="" loading="lazy" referrerpolicy="no-referrer" width="56" height="56">` : '🖼️'}</div>
+    <div class="grow"><div class="iname">${esc(x.name)} <span class="muted mono">${short(x.address)}</span></div>
+    <div class="tags"><span class="tag">cNFT${x.version === 'v2' ? ' v2' : ''}</span>${ok ? '' : `<span class="tag bad">${t('ov.r.' + x.blocker)}</span>`}</div>
+    <div class="muted small">${ok ? t('sm.cnft') : ''}</div></div><div class="amt">1</div></label>`;
+}
+
 function domainRow(d) {
   const ok = d.canTransfer;
   return `<label class="item ${ok ? '' : 'disabled'}"><input type="checkbox" data-sel="${esc(d.address)}" ${ok ? '' : 'disabled'} ${S.select.has(d.address) && ok ? 'checked' : ''}>
@@ -368,6 +384,7 @@ function overviewHtml(sc) {
     tile(c.nfts, t('collectibles'), c.nfts ? t('ov.movable', { n: c.nftsMovable }) + (c.pnfts ? ` · ${c.pnfts} pNFT` : '') : ''),
     tile(c.stakes, t('stakes'), c.stakes ? `${sol(o.stakeLamports)} SOL` : ''),
     tile(c.domains, t('domains'), c.domains ? t('ov.movable', { n: c.domainsMovable }) : ''),
+    tile(c.cnfts, t('cnfts'), c.cnfts ? t('ov.movable', { n: c.cnftsMovable }) : ''),
     tile(`${sol(o.stuckLamports)}`, t('ov.stuck'), o.stuckLamports ? t('notRecoverable') : '—', o.stuckLamports ? 'bad' : ''),
     tile(`${sol(o.rentBack)}`, t('ov.rent'), 'SOL', o.rentBack ? 'ok' : ''),
   ].join('');
@@ -385,7 +402,7 @@ function step1() {
   const sc = S.scan;
   let res = '';
   if (sc) {
-    const movable = [...sc.items.filter(i => i.canTransfer || i.canClose), ...(sc.stakes || []).filter(x => x.defaultMode), ...(sc.domains || []).filter(d => d.canTransfer)];
+    const movable = [...sc.items.filter(i => i.canTransfer || i.canClose), ...(sc.stakes || []).filter(x => x.defaultMode), ...(sc.domains || []).filter(d => d.canTransfer), ...(sc.cnfts || []).filter(x => x.canTransfer)];
     const details = `${walletBadge(sc.wallet)}
     ${sc.wallet.kind !== 'normal' && sc.wallet.lamports > 0 ? `<div class="note warn">${t('solLost', { sol: sol(sc.wallet.lamports) })}</div>` : ''}
     ${sc.wallet.kind === 'normal' ? `<div class="note">${t('normalHint')}</div>` : ''}
@@ -394,10 +411,15 @@ function step1() {
       const nfts = sc.items.filter(i => i.isNft), toks = sc.items.filter(i => !i.isNft);
       const stk = sc.stakes?.length ? `<h3>${t('stakes')} (${sc.stakes.length})</h3><div class="items">${sc.stakes.map(stakeRow).join('')}</div><p class="small muted">${t('stakeNote')}</p>${sc.stakePartial ? `<div class="note warn small">${t('stakePartial')}</div>` : ''}` : (sc.stakePartial ? `<div class="note small">${t('stakePartial')}</div>` : '');
       const dom = sc.domains?.length ? `<h3>${t('domains')} (${sc.domains.length})</h3><div class="items">${sc.domains.map(domainRow).join('')}</div>` : '';
+      const cn = sc.cnfts?.length ? `<h3>${t('cnfts')} (${sc.cnfts.length})</h3>
+        ${sc.cnfts.filter(x => x.canTransfer).length > CNFT_DEFAULT_MAX ? `<div class="note small">${t('cn.many')}</div>` : ''}
+        <div class="row"><button class="linkbtn" data-act="cnftAll">${t('cn.selAll')}</button> · <button class="linkbtn" data-act="cnftNone">${t('cn.selNone')}</button></div>
+        <div class="items">${sc.cnfts.map(cnftRow).join('')}</div><p class="small muted">${t('cn.note')}</p>${sc.cnftsTruncated ? `<div class="note small">${t('cn.truncated')}</div>` : ''}` : '';
+      const cnNote = sc.cnftsUnavailable ? `<div class="note warn small">${t('cn.unavailable')}</div>` : '';
       const domNote = sc.domainsPartial ? `<div class="note warn small">${t('domainsPartial')}</div>` : '';
-      if (!sc.items.length) return `<h3>${t('assets')} (0)</h3><p class="muted">${t('noTokens')}</p>${stk}${dom}${domNote}`;
+      if (!sc.items.length) return `<h3>${t('assets')} (0)</h3><p class="muted">${t('noTokens')}</p>${stk}${dom}${cn}${domNote}${cnNote}`;
       return `${toks.length ? `<h3>${t('assets')} (${toks.length})</h3><div class="items">${toks.map(itemRow).join('')}</div>` : ''}
-      ${nfts.length ? `<h3>${t('collectibles')} (${nfts.length})</h3><div class="items">${nfts.map(itemRow).join('')}</div><p class="small muted">${t('nftNote')}</p>` : ''}${stk}${dom}${domNote}`;
+      ${nfts.length ? `<h3>${t('collectibles')} (${nfts.length})</h3><div class="items">${nfts.map(itemRow).join('')}</div><p class="small muted">${t('nftNote')}</p>` : ''}${stk}${dom}${cn}${domNote}${cnNote}`;
     })()}
     <details class="addmint" ${sc.partial || !sc.items.length ? 'open' : ''}><summary>${t('addMintTitle')}</summary>
       <p class="small muted">${t('addMintBody')}</p>
@@ -494,9 +516,10 @@ function step4() {
   const ready = S.feeAck || !feeNow();
   return `<section class="card"><h2>${t('s4.title')}</h2>
   <p class="muted">${t('s4.body', { r: short(S.receiver) })}</p>
+  ${S.skippedCnfts?.length && !sess ? `<div class="note warn small">${t('cn.skipped', { n: S.skippedCnfts.length })}</div>` : ''}
   ${meta.map((m, i) => `<div class="tx"><div class="txh"><b>${t('tx')} ${m.n}/${meta.length}</b>
      <span class="tag ${sims[i]?.ok ? 'ok' : 'bad'}">${sims[i]?.ok ? t('simOk', { cu: (sims[i].units || 0).toLocaleString() }) : t('simFail')}</span></div>
-     <ul>${m.items.map(it => `<li>${esc(it.label)} — ${it.domain ? t('sm.domain') : it.stake ? t('sm.' + it.stake) : `${it.transfers ? t('act.move') : ''}${it.transfers && it.closes ? ' + ' : ''}${it.closes ? t('act.closeShort') : ''}`}</li>`).join('')}
+     <ul>${m.items.map(it => `<li>${esc(it.label)} — ${it.cnft ? t('sm.cnft') : it.domain ? t('sm.domain') : it.stake ? t('sm.' + it.stake) : `${it.transfers ? t('act.move') : ''}${it.transfers && it.closes ? ' + ' : ''}${it.closes ? t('act.closeShort') : ''}`}</li>`).join('')}
      ${m.fee && feeNow() ? `<li class="fee">${t('feeLine', { fee: feeText(feeNow()), to: short(feeNow().to) })}</li>` : ''}</ul>
      ${!sims[i]?.ok && sims[i]?.logs ? `${sims[i].logs.some(l => /Stake1111.*failed: custom program error: 0x10/.test(l)) ? `<div class="note warn small">${t('stakeEpochBusy')}</div>` : ''}<pre>${esc(sims[i].logs.slice(-8).join('\n'))}</pre>` : ''}</div>`).join('')}
   ${costs()}
@@ -571,6 +594,8 @@ document.addEventListener('click', (e) => {
     S.extraDomains = [...new Set([...(S.extraDomains || []), n.replace(/\.sol$/, '')])]; S.domainsFor = S.compromised;
     $('#addr').value = S.compromised; doScan();
   }
+  if (a === 'cnftAll') { (S.scan?.cnfts || []).filter(x => x.canTransfer).forEach(x => S.select.add(x.address)); render(); }
+  if (a === 'cnftNone') { (S.scan?.cnfts || []).forEach(x => S.select.delete(x.address)); render(); }
   if (a === 'tab') { S.tab = el.dataset.tab; render(); }
   if (a === 'reload') { location.replace(`${location.pathname}?v=${Date.now()}`); }
   if (a === 'to2') { S.step = 2; saveSession(); render(); }

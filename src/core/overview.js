@@ -2,16 +2,17 @@
 const movableItem = (i) => i.canTransfer || i.canClose;
 
 export function buildOverview(scan) {
-  const w = scan.wallet, items = scan.items || [], stakes = scan.stakes || [], domains = scan.domains || [];
+  const w = scan.wallet, items = scan.items || [], stakes = scan.stakes || [], domains = scan.domains || [], cnfts = scan.cnfts || [];
   const toks = items.filter(i => !i.isNft), nfts = items.filter(i => i.isNft);
   const counts = {
     tokens: toks.length, tokensMovable: toks.filter(movableItem).length,
     nfts: nfts.length, pnfts: nfts.filter(i => i.isPnft).length, nftsMovable: nfts.filter(movableItem).length,
     stakes: stakes.length, stakesActionable: stakes.filter(s => s.defaultMode).length,
     domains: domains.length, domainsMovable: domains.filter(d => d.canTransfer).length,
+    cnfts: cnfts.length, cnftsMovable: cnfts.filter(c => c.canTransfer).length,
   };
-  counts.movable = counts.tokensMovable + counts.nftsMovable + counts.stakesActionable + counts.domainsMovable;
-  counts.found = counts.tokens + counts.nfts + counts.stakes + counts.domains;
+  counts.movable = counts.tokensMovable + counts.nftsMovable + counts.stakesActionable + counts.domainsMovable + counts.cnftsMovable;
+  counts.found = counts.tokens + counts.nfts + counts.stakes + counts.domains + counts.cnfts;
   const stakeLamports = stakes.reduce((s, x) => s + Number(x.lamports), 0);
   const stakeWithdrawable = stakes.filter(x => x.can.withdraw).reduce((s, x) => s + Number(x.lamports), 0);
   const stuckLamports = w.kind !== 'normal' && w.kind !== 'empty' ? w.lamports : 0;
@@ -21,6 +22,8 @@ export function buildOverview(scan) {
   for (const i of items) if (!movableItem(i)) blocked.push({ type: i.isNft ? 'nft' : 'token', address: i.address, name: i.isNft ? i.name : (i.symbol || i.name), reasons: i.blockers || [] });
   for (const s of stakes) if (!s.defaultMode) blocked.push({ type: 'stake', address: s.address, name: 'Stake', reasons: [s.locked ? 'locked' : s.state === 'deactivating' ? 'cooling' : 'no-authority'] });
   for (const d of domains) if (!d.canTransfer) blocked.push({ type: 'domain', address: d.address, name: d.name || 'Domain', reasons: [d.blocker || 'class'] });
+
+  for (const c of cnfts) if (!c.canTransfer) blocked.push({ type: 'cnft', address: c.address, name: c.name || 'cNFT', reasons: [c.blocker || 'unknown'] });
 
   const warnings = {
     permanentDelegate: items.filter(i => (i.warnings || []).includes('permanent-delegate')).length,
@@ -42,6 +45,9 @@ export function buildOverview(scan) {
   if (warnings.transferFee) act('transferFee', 'info', { n: warnings.transferFee });
   if (stuckLamports > 0) act('stuckSol', 'urgent', { lamports: stuckLamports, kind: w.kind });
   else if (w.kind === 'normal' && w.lamports > 0) act('normalSol', 'info', { lamports: w.lamports });
+  if (scan.cnftsUnavailable) act('cnftUnavailable', 'todo');
+  if (counts.cnftsMovable > 20) act('cnftMany', 'info', { n: counts.cnftsMovable });
+  if (scan.cnftsTruncated) act('cnftTruncated', 'info');
   if (scan.partial) act('scanPartial', 'todo');
   if (scan.stakePartial) act('stakePartial', 'info');
   if (scan.domainsPartial) act('domainsPartial', 'info');

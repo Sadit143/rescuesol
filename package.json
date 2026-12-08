@@ -13,6 +13,7 @@
     "test:nft": "node test/nft-e2e.mjs",
     "test:stake": "node test/stake-e2e.mjs",
     "test:domains": "node test/domains-e2e.mjs",
+    "test:cnft": "node test/cnft-e2e.mjs",
     "test:overview": "node test/overview-test.mjs"
   },
   "license": "MIT",
@@ -24,10 +25,13 @@
     "buffer": "6.0.3"
   },
   "devDependencies": {
+    "@metaplex-foundation/mpl-bubblegum": "^6.0.0",
+    "@metaplex-foundation/mpl-core": "^1.10.0",
     "@metaplex-foundation/mpl-token-auth-rules": "^3.0.3",
     "@metaplex-foundation/mpl-token-metadata": "^4.0.0",
     "@metaplex-foundation/umi": "^1.6.0",
     "@metaplex-foundation/umi-bundle-defaults": "^1.6.0",
+    "@solana/spl-account-compression": "^0.4.1",
     "playwright-core": "1.65.2",
     "vite": "5.4.21"
   }

@@ -18,6 +18,10 @@ o = buildOverview({ wallet: w('normal', 5_000_000), items: [], stakes: [], domai
 checks.empty_normal = o.counts.found === 0 && ids(o).includes('nothingFound') && ids(o).includes('normalSol') && !ids(o).includes('moveNow') && !ids(o).includes('fee') && o.stuckLamports === 0;
 o = buildOverview({ wallet: w('nonce', 1_000_000), items: [tok({ warnings: ['permanent-delegate', 'transfer-fee'] })], stakes: [], domains: [], rentInTokenAccounts: 2000 });
 checks.nonce_and_warnings = o.stuckLamports === 1_000_000 && ids(o).includes('permDelegate') && ids(o).includes('transferFee') && o.actions.find(a => a.id === 'stuckSol').params.kind === 'nonce';
+o = buildOverview({ wallet: w('reassigned', 0), items: [], stakes: [], domains: [], cnfts: Array.from({ length: 25 }, (_, i) => ({ address: 'C' + i, name: 'c', canTransfer: true })).concat([{ address: 'CF', name: 'f', canTransfer: false, blocker: 'frozen' }]), cnftsTruncated: true, cnftsUnavailable: false, rentInTokenAccounts: 0 });
+checks.cnfts = o.counts.cnfts === 26 && o.counts.cnftsMovable === 25 && o.counts.movable === 25 && ids(o).includes('cnftMany') && ids(o).includes('cnftTruncated') && o.blocked.some(b => b.type === 'cnft' && b.reasons[0] === 'frozen') && !ids(o).includes('nothingFound');
+o = buildOverview({ wallet: w('normal', 0), items: [], stakes: [], domains: [], cnfts: [], cnftsUnavailable: true, rentInTokenAccounts: 0 });
+checks.cnft_unavailable = ids(o).includes('cnftUnavailable') && !ids(o).includes('cnftMany');
 console.log(checks);
 const bad = Object.entries(checks).filter(([, v]) => !v).map(([k]) => k);
 console.log(bad.length ? 'FAILED: ' + bad.join(', ') : 'ALL OVERVIEW CHECKS PASSED');
