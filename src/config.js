@@ -7,21 +7,22 @@
 // paid by the SAFE fee-payer wallet, never by the compromised wallet).
 // While this is an empty string the service fee is DISABLED: no fee
 // instruction is added to any transaction and the UI shows "No service fee".
-export const FEE_ADDRESS = '';
+export const FEE_ADDRESS = 'ERGBWwNQy13vWLKoXMngXkS2KEYbHYKiAmX7WRGw8s8K';
 
 // Service fee in lamports (1 SOL = 1_000_000_000 lamports). 5_000_000 = 0.005 SOL.
 export const FEE_LAMPORTS = 5_000_000;
 
-// Default RPC endpoint. Users can paste their own (e.g. Helius, Triton, QuickNode)
-// in Settings; the public endpoint is heavily rate-limited.
-export const DEFAULT_RPC = 'https://api.mainnet-beta.solana.com';
+// Default RPC for mainnet. Keyless, allows browser (CORS) requests and supports
+// getTokenAccountsByOwner for both the SPL Token and Token-2022 programs.
+// (Tested Dec 2026 from a browser: api.mainnet-beta.solana.com answers 403 to
+// browsers, publicnode blocks getTokenAccountsByOwner, Pocket excludes both token programs.)
+export const DEFAULT_RPC = 'https://solana.twnodes.com';
 
-// Keyless public endpoints tried in order (per RPC method) when no custom RPC is set.
-// The official endpoint often answers 403 to browser requests, and free public
-// endpoints block some methods, so a personal RPC URL is strongly recommended.
+// Automatic fallback chain used while the user has not set a custom RPC.
 export const PUBLIC_FALLBACK_RPCS = [
-  DEFAULT_RPC,
-  'https://solana-rpc.publicnode.com',
+  DEFAULT_RPC,                          // Trust Wallet public RPC (token queries OK)
+  'https://solana-rpc.publicnode.com',  // other methods OK; blocks indexed token queries
+  'https://solana.api.pocket.network',  // other methods OK; excludes both token programs from its index
 ];
 
 // Explorer used for result links. `cluster` query is appended automatically

@@ -85,19 +85,23 @@ export async function scanWallet(connection, address, { onProgress = () => {}, m
   const tokenAccounts = [];
   let partial = false;
   try {
+    const failed = [];
     for (const programId of [TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID]) {
-      const res = await connection.getTokenAccountsByOwner(owner, { programId }, 'confirmed');
-      for (const { pubkey, account } of res.value) {
-        try { tokenAccounts.push({ programId, acc: unpackAccount(pubkey, account, programId), lamports: account.lamports }); }
-        catch (e) { /* not a token account */ }
-      }
+      try {
+        const res = await connection.getTokenAccountsByOwner(owner, { programId }, 'confirmed');
+        for (const { pubkey, account } of res.value) {
+          try { tokenAccounts.push({ programId, acc: unpackAccount(pubkey, account, programId), lamports: account.lamports }); }
+          catch (e) { /* not a token account */ }
+        }
+      } catch (e) { failed.push(e); }
     }
+    if (failed.length) throw failed[0];
   } catch (e) {
     // Keyless public RPCs often block this indexed query. Fall back to discovery via history + known mints.
-    if (!/blocked|forbidden|403|429|personal token|too many|api key|All RPC/i.test(String(e?.message || e))) throw e;
+    if (!/blocked|forbidden|403|429|personal token|too many|api key|excluded|All RPC/i.test(String(e?.message || e))) throw e;
     partial = true;
-    tokenAccounts.length = 0;
-    tokenAccounts.push(...(await discoverTokenAccounts(connection, owner, onProgress, maxHistory)));
+    const seen = new Set(tokenAccounts.map(t => t.acc.address.toBase58()));
+    for (const t of await discoverTokenAccounts(connection, owner, onProgress, maxHistory)) if (!seen.has(t.acc.address.toBase58())) tokenAccounts.push(t);
   }
 
   const mintKeys = [...new Map(tokenAccounts.map(t => [t.acc.mint.toBase58(), t.acc.mint])).values()];

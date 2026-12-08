@@ -60,7 +60,8 @@ await page.waitForSelector('text=Fee payer:');
 await page.click('[data-act=build]');
 await page.waitForSelector('.tx', { timeout: 60000 });
 await shot('3-approve');
-const ack = await page.$('[data-act=feeAck]'); if (ack) await ack.check();
+console.log('fee row:', (await page.textContent('.costs')).replace(/\s+/g,' '));
+await page.locator('[data-act=feeAck]').check();
 // pass 1: safe wallet signs (prepares nonce, partial-signs)
 await page.click('[data-act=sign][data-role=fee]');
 await page.waitForSelector('.signer.signed', { timeout: 60000 });

@@ -5,7 +5,7 @@
 // them in order per RPC method and remember which one worked.
 import { Connection } from '@solana/web3.js';
 
-const FAILOVER_ERR = /blocked|personal token|forbidden|rate limit|too many|api key|not available|upgrade/i;
+const FAILOVER_ERR = /blocked|personal token|forbidden|rate limit|too many|api key|not available|upgrade|excluded|dedicated node|maximum of/i;
 
 export function makeConnection(urls, commitment = 'confirmed') {
   const list = (Array.isArray(urls) ? urls : [urls]).filter(Boolean);

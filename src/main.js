@@ -10,10 +10,19 @@ import * as W from './wallets.js';
 import { t, setLang, getLang } from './i18n.js';
 
 // ---------------------------------------------------------------- state
+const OLD_PUBLIC_DEFAULTS = ['https://api.mainnet-beta.solana.com'];
+function initialRpc() {
+  try {
+    const v = localStorage.getItem('rescuesol.rpc');
+    // Older builds defaulted to the official endpoint, which refuses browser requests.
+    if (!v || OLD_PUBLIC_DEFAULTS.includes(v.replace(/\/$/, ''))) return DEFAULT_RPC;
+    return v;
+  } catch { return DEFAULT_RPC; }
+}
 const FEE = (() => { try { return FEE_ADDRESS && FEE_LAMPORTS > 0 ? { to: new PublicKey(FEE_ADDRESS).toBase58(), lamports: FEE_LAMPORTS } : null; } catch { return null; } })();
 const SKEY = 'rescuesol.session.v1';
 const S = {
-  step: 1, rpc: localStorage.getItem('rescuesol.rpc') || DEFAULT_RPC, conn: null,
+  step: 1, rpc: initialRpc(), conn: null,
   compromised: '', scan: null, select: new Set(), closeAccounts: true, receiver: '',
   feePayer: null, feeWallet: null, useNonce: true, plan: null, groups: null, cuPrice: 0,
   keys: {}, busy: '', error: '', notice: '', feeAck: !FEE,
@@ -29,13 +38,13 @@ const txLink = (sig) => `${EXPLORER_TX}${sig}${cluster()}`;
 const accLink = (a) => `${EXPLORER_ACCOUNT}${a}${cluster()}`;
 
 function saveSession() {
-  const s = { compromised: S.compromised, receiver: S.receiver, feePayer: S.feePayer, feeWallet: S.feeWallet, useNonce: S.useNonce, closeAccounts: S.closeAccounts, step: S.step, session: S.session, rpc: S.rpc };
+  const s = { compromised: S.compromised, receiver: S.receiver, feePayer: S.feePayer, feeWallet: S.feeWallet, useNonce: S.useNonce, closeAccounts: S.closeAccounts, step: S.step, session: S.session, rpc: S.rpc, feeAck: S.feeAck };
   try { sessionStorage.setItem(SKEY, JSON.stringify(s)); } catch {}
 }
 function loadSession() {
   try {
     const s = JSON.parse(sessionStorage.getItem(SKEY) || 'null'); if (!s) return;
-    Object.assign(S, { compromised: s.compromised || '', receiver: s.receiver || '', feePayer: s.feePayer || null, feeWallet: s.feeWallet || null, useNonce: s.useNonce ?? true, closeAccounts: s.closeAccounts ?? true, session: s.session || null });
+    Object.assign(S, { compromised: s.compromised || '', receiver: s.receiver || '', feePayer: s.feePayer || null, feeWallet: s.feeWallet || null, useNonce: s.useNonce ?? true, closeAccounts: s.closeAccounts ?? true, session: s.session || null, feeAck: !FEE || !!s.feeAck });
     if (S.session?.txs?.length) S.step = S.session.results?.length === S.session.txs.length ? 5 : 4;
   } catch {}
 }
@@ -75,6 +84,7 @@ async function connectWallet(id, role) {
       if (S.session?.txs?.length && S.feePayer && S.feePayer !== pk) { S.error = t('err.feePayerLocked', { pk: short(S.feePayer) }); return; }
       S.feePayer = pk; S.feeWallet = id; S.plan = null; await refreshFeeBalance(); saveSession();
     }
+    if (role === 'any') { if (S.step === 3 && !S.feePayer && pk !== S.compromised) { S.feePayer = pk; S.feeWallet = id; S.plan = null; await refreshFeeBalance(); saveSession(); } }
     if (role === 'auth' && pk !== S.compromised) S.error = t('err.notCompromised', { pk: short(pk), want: short(S.compromised) });
   });
 }
@@ -181,10 +191,38 @@ async function cleanupNonces() {
 // ---------------------------------------------------------------- rendering
 function itemLabel(i) { return i.isNft ? `${i.name !== 'NFT' ? i.name : 'NFT'} ${short(i.mint)}` : `${i.uiAmount} ${i.symbol || short(i.mint)}`; }
 
+const connectedList = () => Object.entries(S.keys).filter(([, k]) => k);
+function headerWalletLabel() {
+  const c = connectedList();
+  if (!c.length) return '🔌 ' + t('connectWallet');
+  return '🟢 ' + [...new Set(c.map(([, k]) => short(k)))].join(' · ');
+}
+
+/** Panel opened from the header: connect, see which accounts are connected, deep links for mobile browsers. */
+function walletPanel() {
+  if (!S.showWalletPanel) return '';
+  const found = W.detected();
+  const url = location.href;
+  const rows = connectedList().map(([id, k]) => `<li><b>${esc(W.WALLETS.find(w => w.id === id)?.name || id)}</b>: <span class="mono">${esc(k)}</span>${k === S.compromised ? ` <span class="tag bad">${t('tag.compromised')}</span>` : ''}</li>`).join('');
+  let body;
+  if (found.length) {
+    body = `<div class="wallets">${found.map(w => `<button class="btn wallet-btn" data-act="connect" data-w="${w.id}" data-role="any"><span class="wname">${w.name}</span><span class="small muted">${S.keys[w.id] ? '✓ ' + short(S.keys[w.id]) : t('tapConnect')}</span></button>`).join('')}</div>`;
+  } else if (W.isMobile()) {
+    body = `<div class="note">${t('mobileNoWallet')}</div><div class="wallets">${W.WALLETS.filter(w => w.deeplink).map(w => `<a class="btn wallet-btn primary" href="${esc(w.deeplink(url))}"><span class="wname">${t('openIn', { w: w.name })}</span></a>`).join('')}</div>`;
+  } else {
+    body = `<div class="note">${t('desktopNoWallet')}</div>`;
+  }
+  return `<div class="card walletpanel"><div class="txh"><h3 style="margin:0">🔌 ${t('connectWallet')}</h3><button class="linkbtn" data-act="walletPanel">${t('close')}</button></div>
+    ${rows ? `<ul class="connlist">${rows}</ul>` : ''}
+    ${body}
+    <p class="small muted">${t('connectSafe')}</p></div>`;
+}
+
 function header() {
   return `<header class="top">
     <a class="brand" href="./" aria-label="RescueSOL home"><img src="${import.meta.env.BASE_URL}logo.svg" alt="" width="34" height="34"><span>Rescue<b>SOL</b></span></a>
     <div class="top-actions">
+      <button class="chip connect ${Object.values(S.keys).some(Boolean) ? 'connected' : ''}" data-act="walletPanel">${headerWalletLabel()}</button>
       <button class="chip" data-act="lang">${getLang() === 'en' ? 'বাংলা' : 'English'}</button>
       <button class="chip" data-act="settings" aria-label="Settings">⚙︎ RPC</button>
     </div></header>
@@ -274,11 +312,14 @@ function step2() {
 
 function walletButtons(role) {
   const found = W.detected();
+  const url = location.href;
   if (!found.length) {
-    const url = location.href;
-    return `<div class="note">${t('noWallet')}</div><div class="row">${W.WALLETS.filter(w => w.deeplink).map(w => `<a class="btn" href="${esc(w.deeplink(url))}">${t('openIn', { w: w.name })}</a>`).join('')}</div>`;
+    return `<div class="connect-box"><div class="cb-title">🔌 ${t('connectWallet')}</div>
+    <div class="note">${W.isMobile() ? t('mobileNoWallet') : t('desktopNoWallet')}</div>
+    <div class="wallets">${W.WALLETS.filter(w => w.deeplink).map(w => `<a class="btn wallet-btn primary" href="${esc(w.deeplink(url))}"><span class="wname">${t('openIn', { w: w.name })}</span></a>`).join('')}</div></div>`;
   }
-  return `<div class="row">${found.map(w => `<button class="btn" data-act="connect" data-w="${w.id}" data-role="${role}">${t('connectW', { w: w.name })}${S.keys[w.id] ? ` · <span class="mono">${short(S.keys[w.id])}</span>` : ''}</button>`).join('')}</div>`;
+  return `<div class="connect-box"><div class="cb-title">🔌 ${t('connectWallet')}</div>
+  <div class="wallets">${found.map(w => `<button class="btn wallet-btn" data-act="connect" data-w="${w.id}" data-role="${role}"><span class="wname">${w.name}</span><span class="small muted">${S.keys[w.id] ? '✓ ' + short(S.keys[w.id]) : t('tapConnect')}</span></button>`).join('')}</div></div>`;
 }
 
 function costs() {
@@ -363,7 +404,7 @@ function howItWorks() {
 
 function render() {
   const steps = { 1: step1, 2: step2, 3: step3, 4: step4, 5: step5 };
-  $('#app').innerHTML = `${header()}<main>${settings()}${stepper()}
+  $('#app').innerHTML = `${header()}<main>${walletPanel()}${settings()}${stepper()}
    ${S.error ? `<div class="note bad err"><pre>${esc(S.error)}</pre></div>` : ''}
    ${S.busy ? `<div class="busy"><span class="spin"></span>${esc(S.busy)}</div>` : ''}
    ${steps[S.step]()}${howItWorks()}</main>
@@ -377,6 +418,12 @@ document.addEventListener('click', (e) => {
   if (el.tagName === 'INPUT') return; // handled by change
   if (a === 'lang') { setLang(getLang() === 'en' ? 'bn' : 'en'); render(); }
   if (a === 'settings') { S.showSettings = !S.showSettings; render(); }
+  if (a === 'walletPanel') {
+    const found = W.detected();
+    // In a wallet's in-app browser (one injected wallet, not connected yet) connect it straight away.
+    if (!S.showWalletPanel && !connectedList().length && found.length === 1) { connectWallet(found[0].id, S.step === 3 ? 'fee' : 'any'); return; }
+    S.showWalletPanel = !S.showWalletPanel; render();
+  }
   if (a === 'saveRpc' || a === 'defRpc') {
     const v = a === 'defRpc' ? DEFAULT_RPC : $('#rpc').value.trim();
     try { const u = new URL(v); if (!/^https?:$/.test(u.protocol)) throw 0; S.rpc = v; localStorage.setItem('rescuesol.rpc', v); S.conn = connFor(v); S.showSettings = false; S.notice = ''; S.error = ''; render(); }
@@ -384,9 +431,14 @@ document.addEventListener('click', (e) => {
   }
   if (a === 'scan') doScan();
   if (a === 'to2') { S.step = 2; saveSession(); render(); }
-  if (a === 'to3') { S.receiver = $('#recv').value.trim(); S.step = 3; saveSession(); refreshFeeBalance().then(render).catch(() => {}); render(); }
+  if (a === 'to3') {
+    S.receiver = $('#recv').value.trim(); S.step = 3;
+    // A safe wallet already connected from the header becomes the fee payer.
+    const k = connectedList().find(([, pk]) => pk && pk !== S.compromised);
+    if (!S.feePayer && k) { S.feePayer = k[1]; S.feeWallet = k[0]; S.plan = null; }
+    saveSession(); refreshFeeBalance().then(render).catch(() => {}); render(); }
   if (a === 'back') { if (S.step === 4 && S.session) { if (!confirm(t('confirmBack'))) return; } S.step = Math.max(1, S.step - 1); S.error = ''; render(); }
-  if (a === 'connect') connectWallet(el.dataset.w, el.dataset.role);
+  if (a === 'connect') { S.showWalletPanel = false; connectWallet(el.dataset.w, el.dataset.role); }
   if (a === 'build') buildPlan();
   if (a === 'sign') signAs(el.dataset.role);
   if (a === 'refund') cleanupNonces();
@@ -397,7 +449,7 @@ document.addEventListener('change', (e) => {
   if (el.dataset.sel) { el.checked ? S.select.add(el.dataset.sel) : S.select.delete(el.dataset.sel); render(); }
   if (el.dataset.act === 'closeToggle') { S.closeAccounts = el.checked; render(); }
   if (el.dataset.act === 'nonceToggle') { S.useNonce = el.checked; S.plan = null; saveSession(); render(); }
-  if (el.dataset.act === 'feeAck') { S.feeAck = el.checked; render(); }
+  if (el.dataset.act === 'feeAck') { S.feeAck = el.checked; saveSession(); render(); }
 });
 document.addEventListener('input', (e) => {
   if (e.target.id === 'addr') S.addrDraft = e.target.value;

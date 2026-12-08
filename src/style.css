@@ -52,3 +52,13 @@ footer{text-align:center;color:var(--muted);font-size:13px;padding:10px 16px 40p
 .status,.note,.signer,.tx,.item,dd{overflow-wrap:anywhere}main{overflow-x:hidden}
 .card{overflow-wrap:anywhere}
 .linkbtn{background:none;border:0;color:var(--teal);font:inherit;font-weight:600;cursor:pointer;padding:0;text-decoration:underline}
+.chip.connect{background:var(--teal);border-color:var(--teal);font-weight:700;white-space:nowrap}
+.chip.connect.connected{background:rgba(20,184,166,.18);border-color:var(--teal2)}
+.connect-box{border:2px dashed #9fd9cf;border-radius:12px;padding:12px;margin:12px 0;background:#f5fdfb}
+.cb-title{font-weight:700;margin-bottom:8px}
+.wallets{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px}
+.wallet-btn{flex-direction:column;gap:2px;min-height:56px}
+.wname{font-size:16px}
+.walletpanel{border:2px solid var(--teal2)}
+.connlist{padding-left:18px;font-size:14px}
+@media (max-width:420px){.top{padding:10px 10px}.brand{font-size:18px}.chip{padding:6px 9px;font-size:13px}}

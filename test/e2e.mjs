@@ -13,6 +13,7 @@ import {
   createAssociatedTokenAccountInstruction, getAccount, setAuthority, AuthorityType,
 } from '@solana/spl-token';
 import { scanWallet } from '../src/core/scan.js';
+import { FEE_ADDRESS, FEE_LAMPORTS } from '../src/config.js';
 import * as B from '../src/core/build.js';
 
 const RPC = process.env.RPC || 'http://127.0.0.1:8899';
@@ -26,7 +27,9 @@ async function fund(kp, sol) { const s = await c.requestAirdrop(kp.publicKey, so
 
 const safe = Keypair.generate(), victim = Keypair.generate(), victim2 = Keypair.generate(), attacker = Keypair.generate();
 const receiver = Keypair.generate(), feeWallet = Keypair.generate(), issuer = Keypair.generate();
-const FEE = { to: feeWallet.publicKey.toBase58(), lamports: 5_000_000 };
+// fee config exactly as the website uses it
+const FEE = { to: new PublicKey(FEE_ADDRESS).toBase58(), lamports: FEE_LAMPORTS };
+console.log('FEE config', FEE);
 
 async function token2022WithFee(decimals) {
   const mint = Keypair.generate();
@@ -169,6 +172,7 @@ async function recover({ victimKp, label, useNonce, authorityFirst }) {
 }
 
 async function main() {
+  const feeBefore = await c.getBalance(new PublicKey(FEE_ADDRESS));
   log('RPC', RPC);
   for (const k of [safe, victim, victim2, issuer]) await fund(k, k === issuer ? 10 : 2);
   results.keys = { safe: safe.publicKey.toBase58(), victim1: victim.publicKey.toBase58(), victim2: victim2.publicKey.toBase58(), receiver: receiver.publicKey.toBase58(), feeWallet: feeWallet.publicKey.toBase58() };
@@ -193,7 +197,7 @@ async function main() {
     extras_moved: v1.extras.every((m, i) => bal(recvT, m) === String(1000 + i)),
     victim2_token: bal(recvT, v2.m) === '42000000',
     frozen_left_in_victim: (await getAccount(c, getAssociatedTokenAddressSync(v1.frozenMint, victim.publicKey))).amount === 7n,
-    fee_wallet_got_2x_fee: (await c.getBalance(feeWallet.publicKey)) === 10_000_000,
+    fee_address_got_2x_fee: (await c.getBalance(new PublicKey(FEE_ADDRESS))) - feeBefore === 2 * FEE_LAMPORTS,
     victim_sol_untouched: (await c.getBalance(victim.publicKey)) === victimSolBefore,
     receiver_sol_from_closed_accounts_and_wsol: await c.getBalance(receiver.publicKey),
     safe_sol_left: await c.getBalance(safe.publicKey),
