@@ -145,7 +145,7 @@ async function checkVersion() {
     const v = (await r.json()).build;
     if (!v || v === __BUILD__) return;
     const key = 'rescuesol.reloaded.' + v;
-    if (!sessionStorage.getItem(key) && !S.session?.txs?.length) { sessionStorage.setItem(key, '1'); saveSession(); location.replace(`${location.pathname}?v=${v}`); await new Promise(() => {}); }
+    if (!sessionStorage.getItem(key) && !S.session?.txs?.length) { sessionStorage.setItem(key, '1'); saveSession(); if (S.step === 1 && S.busy) { try { sessionStorage.setItem('rescuesol.autoscan', $('#addr')?.value.trim() || ''); } catch {} } location.replace(`${location.pathname}?v=${v}`); await new Promise(() => {}); }
     if (S.stale !== v) dlog(`newer build ${v} is live (this page is ${__BUILD__})`, 'err');
     S.stale = v;
   } catch {}
@@ -830,15 +830,19 @@ document.addEventListener('input', (e) => {
 document.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.id === 'addr') doScan(); });
 
 // ---------------------------------------------------------------- boot
+const phantomPhoneDefault = () => { try { if (W.isMobile() && W.WALLETS[0].get() && !sessionStorage.getItem(SKEY)) S.useNonce = false; } catch {} };
 loadSession();
+phantomPhoneDefault();
 render();
 let watching = false;
 function startWatch() {
   if (watching) return; watching = true;
-  try { if (W.isMobile() && W.WALLETS[0].get() && !sessionStorage.getItem(SKEY)) S.useNonce = false; } catch {}
+  phantomPhoneDefault();
   W.eagerConnect().catch(() => {});
   W.watch((id, pk) => { S.keys[id] = pk; if (!S.busy) render(); });
 }
 window.addEventListener('load', () => setTimeout(startWatch, 300));
 setTimeout(startWatch, 1200);
+// a scan that triggered the reload to the new build continues by itself
+try { const as = sessionStorage.getItem('rescuesol.autoscan'); sessionStorage.removeItem('rescuesol.autoscan'); if (as && S.step === 1 && $('#addr')) { $('#addr').value = as; dlog(`reloaded to build ${BUILD}; scanning again`); setTimeout(doScan, 400); } } catch {}
 if (S.step === 4 && S.session && !S.plan) { /* restored mid-signing: everything needed is in S.session */ }
