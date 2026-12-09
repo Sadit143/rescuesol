@@ -14,6 +14,7 @@ async function scenario(name, { storage = {}, setup, expectRows = 3, extra } = {
   await page.fill('#addr', WALLET);
   await page.click('[data-act=scan]');
   await page.waitForFunction(() => document.querySelector('.tiles'), null, { timeout: 120000 });
+  await page.click('[data-tab=details]').catch(() => {});
   const rows = await page.locator('.items .item, .items > *').count();
   const text = await page.innerText('main');
   let ok = rows >= expectRows;
