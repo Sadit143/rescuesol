@@ -63,18 +63,33 @@ page.on('console', m => { if (m.type() === 'error') console.log('PAGE ERR', m.te
 page.on('pageerror', e => console.log('PAGEERROR', e.message));
 // QUIRK=guard: like Phantom's Lighthouse, append a guard instruction when the wallet is the first to sign; guard-always: every time
 const QUIRK = process.env.QUIRK || '';
-await page.exposeFunction('__nodeSign', (pk, b64s) => b64s.map(b64 => {
+const safe_pk = () => safe.publicKey.toBase58();
+// QUIRK=phantom: Phantom's documented edits on an unsigned transaction: its own priority fee (moved to the front, replacing ours),
+// a refreshed blockhash and a Lighthouse-style guard; the page must accept these and still finish
+const { ComputeBudgetProgram } = await import('@solana/web3.js');
+const CBID = ComputeBudgetProgram.programId.toBase58();
+await page.exposeFunction('__nodeSign', async (pk, b64s) => { const fresh = QUIRK === 'phantom' ? (await c.getLatestBlockhash('confirmed')).blockhash : null; return b64s.map(b64 => {
   let tx = VersionedTransaction.deserialize(Buffer.from(b64, 'base64'));
   const unsigned = tx.signatures.every(sg => sg.every(b => b === 0));
+  if (QUIRK === 'phantom' && unsigned) {
+    const m = TransactionMessage.decompile(tx.message);
+    const lim = m.instructions.find(ix => ix.programId.toBase58() === CBID && ix.data[0] === 2);
+    const units = (lim ? Buffer.from(lim.data).readUInt32LE(1) : 200000) + 30000; // like Phantom: re-budgeted for its guard
+    m.instructions = m.instructions.filter(ix => ix.programId.toBase58() !== CBID);
+    m.instructions.unshift(ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 7777 }), ComputeBudgetProgram.setComputeUnitLimit({ units }));
+    m.instructions.push(new TransactionInstruction({ programId: MEMO, keys: [], data: Buffer.from('lighthouse-like-guard') }));
+    m.recentBlockhash = fresh;
+    tx = new VersionedTransaction(m.compileToV0Message());
+  }
   if (QUIRK === 'guard-always' || (QUIRK === 'guard' && unsigned)) {
     const m = TransactionMessage.decompile(tx.message);
     m.instructions.push(new TransactionInstruction({ programId: MEMO, keys: [], data: Buffer.from('wallet-guard') }));
     tx = new VersionedTransaction(m.compileToV0Message());
   }
   tx.sign([keys[pk]]); return Buffer.from(tx.serialize()).toString('base64');
-}));
-await page.addInitScript(({ first, rpc, snsParent, quirk }) => {
-  localStorage.setItem('rescuesol.rpc.v2', rpc); localStorage.setItem('rescuesol.dev.guardProgram', 'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr'); localStorage.setItem('rescuesol.dev.signTimeout', '2500'); localStorage.setItem('rescuesol.dev.snsParent', snsParent);
+}); });
+await page.addInitScript(({ first, rpc, snsParent, quirk, signTo }) => {
+  localStorage.setItem('rescuesol.rpc.v2', rpc); localStorage.setItem('rescuesol.dev.guardProgram', 'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr'); localStorage.setItem('rescuesol.dev.signTimeout', signTo); localStorage.setItem('rescuesol.dev.snsParent', snsParent);
   const ls = {}; let current = first; let connected = false;
   const b64 = (u8) => btoa(String.fromCharCode(...u8)); const unb64 = (s) => Uint8Array.from(atob(s), ch => ch.charCodeAt(0));
   const p = {
@@ -88,7 +103,7 @@ await page.addInitScript(({ first, rpc, snsParent, quirk }) => {
   };
   window.phantom = { solana: p }; window.__quirk = quirk;
   window.__switch = (pk) => { current = pk; (ls.accountChanged || []).forEach(cb => cb({ toString: () => pk })); };
-}, { first: safe.publicKey.toBase58(), rpc: RPC, snsParent: tld.toBase58(), quirk: QUIRK });
+}, { first: safe.publicKey.toBase58(), rpc: RPC, snsParent: tld.toBase58(), quirk: QUIRK, signTo: process.env.STOPWAIT ? '600000' : '2500' });
 
 if (process.env.BLOCK_PRICE) await page.route(/jup\.ag|coinbase|coingecko|kraken|binance/, r => r.abort('failed'));
 const URL0 = 'http://127.0.0.1:4173/rescuesol/';
@@ -126,6 +141,9 @@ await shot('2-recv');
 await page.click('[data-act=to3]');
 await page.click('[data-act=connect][data-role=fee]');
 await page.waitForSelector('text=Fee payer:');
+// inside Phantom on a phone the long signing window is off by default; the two-account path below turns it on to cover it
+console.log('nonce window default:', await page.isChecked('[data-act=nonceToggle]'));
+if (!process.env.LOCALKEY_FIRST) await page.locator('[data-act=nonceToggle]').check();
 await page.click('[data-act=build]');
 await page.waitForSelector('.tx', { timeout: 60000 });
 await shot('3-approve');
@@ -138,6 +156,17 @@ const feeOk = /\$1\.00 \(≈ [\d.]+ SOL\)/.test(feeRow) && /\$1\.00 \(≈/.test(
 console.log('FEE UI', feeOk);
 if (!feeOk) { console.log('UI TEST FAILED (fee display)'); process.exit(1); }
 await page.locator('[data-act=feeAck]').check();
+if (process.env.STOPWAIT) { // wallet never answers: after 20 s the page offers "Stop waiting"; tapping it must free the page
+  await page.click('[data-act=sign][data-role=fee]');
+  await page.waitForSelector('[data-act=unstick]', { timeout: 40000 });
+  const waitTxt = await page.textContent('.busy .wait');
+  await page.click('[data-act=unstick]');
+  await page.waitForSelector('.err-inline:has-text("Stopped waiting")', { timeout: 5000 });
+  const signEnabled = await page.isEnabled('[data-act=sign][data-role=fee]');
+  const log = await page.textContent('#dbglog');
+  console.log('STOPWAIT', JSON.stringify(waitTxt.slice(0, 80)), 'sign enabled:', signEnabled, 'log:', /asking Phantom to sign/.test(log) && /Stop waiting/.test(log));
+  await browser.close(); process.exit(signEnabled && /Stop waiting/.test(log) ? 0 : 1);
+}
 if (['hang', 'nothing', 'throw'].includes(QUIRK)) {
   await page.click('[data-act=sign][data-role=fee]');
   await page.waitForSelector('.err-inline', { timeout: 20000 });
@@ -147,7 +176,21 @@ if (['hang', 'nothing', 'throw'].includes(QUIRK)) {
   const okMsg = { hang: /did not answer/, nothing: /returned nothing/, throw: /refused|rejected|failed to sign|4001/ }[QUIRK].test(msg);
   await browser.close(); if (!okMsg) { console.log('UI TEST FAILED (quirk ' + QUIRK + ')'); process.exit(1); } console.log('QUIRK OK'); process.exit(0);
 }
+if (process.env.LOCALKEY_FIRST) {
+  // phone flow: paste the compromised key first, ONE tap -> Phantom confirms once -> page signs locally on Phantom's message -> sent
+  await page.click('details.localkey summary');
+  await page.fill('#localKey', bs58.encode(victim.secretKey));
+  await page.click('[data-act=signLocal]');
+  await page.waitForSelector('text=Recovery complete', { timeout: 120000 }).catch(async e => { console.log('DEBUG LOG:\n' + await page.textContent('#dbglog').catch(() => '')); console.log('MAIN:', (await page.innerText('main')).slice(0, 1500)); throw e; });
+  const log = await page.textContent('#dbglog');
+  console.log('DEBUG LOG:\n' + log);
+  const signLog = await page.evaluate(() => window.__signLog);
+  const ok = signLog.length === 1 && signLog[0].startsWith(safe_pk()) && /wallet returned/.test(log) && /confirmed/.test(log) && (QUIRK !== 'phantom' || /ComputeBudget values changed/.test(log));
+  console.log('LOCALKEY_FIRST signLog', signLog, 'ok', ok);
+  if (!ok) { console.log('UI TEST FAILED (localkey-first)'); process.exit(1); }
+}
 // pass 1: safe wallet signs (prepares nonce, partial-signs)
+if (!process.env.LOCALKEY_FIRST) {
 await page.click('[data-act=sign][data-role=fee]');
 await page.waitForSelector('.signer.signed', { timeout: 60000 });
 await shot('4-after-pass1');
@@ -170,15 +213,19 @@ await page.evaluate((pk) => window.__switch(pk), victim.publicKey.toBase58());
 await page.waitForSelector('[data-act=sign][data-role=auth]:not([disabled])', { timeout: 10000 });
 await page.click('[data-act=sign][data-role=auth]');
 }
-await page.waitForSelector('text=Recovery complete', { timeout: 90000 });
+}
+await page.waitForSelector('text=Recovery complete', { timeout: 90000 }).catch(async e => { console.log('DEBUG LOG:\n' + await page.textContent('#dbglog').catch(() => '')); throw e; });
 await shot('5-result');
+if (!process.env.LOCALKEY_FIRST) console.log('DEBUG LOG (tail):\n' + (await page.textContent('#dbglog')).split('\n').slice(-8).join('\n'));
 const links = await page.$$eval('a[href*="solscan.io/tx/"]', as => as.map(a => a.href));
 console.log('result links', links);
 // refund nonce deposit: switch back to safe
 await page.evaluate((pk) => window.__switch(pk), safe.publicKey.toBase58());
+if (!process.env.LOCALKEY_FIRST) {
 await page.waitForSelector('[data-act=refund]', { timeout: 10000 });
 await page.click('[data-act=refund]');
 await page.waitForSelector('text=Deposit refunded', { timeout: 60000 });
+}
 await shot('6-refunded');
 console.log('signLog', await page.evaluate(() => window.__signLog));
 const parsed = await c.getParsedTokenAccountsByOwner(receiver.publicKey, { programId: TOKEN_PROGRAM_ID });

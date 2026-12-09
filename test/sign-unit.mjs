@@ -42,5 +42,42 @@ checks.tampering_refused = !!e2 && /modified the transaction/.test(e2.message);
 // 6. invalid signature refused
 base = mk(); const forged = wallet(base, A); forged.signatures[0] = new Uint8Array(64).fill(7);
 checks.bad_sig_refused = !!throws(() => B.adoptSigned(base, forged, A.publicKey));
+// 7. Phantom-style edits (documented: priority fee added, blockhash refreshed, Lighthouse guards) on the FIRST signature,
+//    then the pasted compromised key signs exactly the returned message (the new phone flow)
+const { ComputeBudgetProgram } = await import('@solana/web3.js');
+const phantomEdit = (tx, kp, { cb = true, bh = true, guard = true, prepend = true } = {}) => {
+  const m = TransactionMessage.decompile(tx.message);
+  if (cb) (prepend ? m.instructions.unshift.bind(m.instructions) : m.instructions.push.bind(m.instructions))(ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 50000 }));
+  if (guard) m.instructions.push(new TransactionInstruction({ programId: LH, keys: [{ pubkey: kp.publicKey, isSigner: false, isWritable: false }], data: Buffer.from('g') }));
+  if (bh) m.recentBlockhash = Keypair.generate().publicKey.toBase58();
+  const t = new VersionedTransaction(m.compileToV0Message()); t.sign([kp]); return t;
+};
+base = mk();
+const e7 = throws(() => B.adoptSigned(base, phantomEdit(base, A), A.publicKey));
+checks.strict_refuses_cb_and_blockhash = !!e7 && /ComputeBudget/.test(e7.message) && /blockhash replaced/.test(e7.message);
+const r7 = B.adoptSigned(base, phantomEdit(base, A), A.publicKey, { resign: [Bk], flexible: true });
+checks.flexible_accepts_phantom_edits = r7.guarded && valid(r7.tx, A) && valid(r7.tx, Bk) && B.missingSigners(r7.tx).length === 0 && B.checkSignatures(r7.tx).every(c => c.state === 'valid');
+// pre-signed by the local key before Phantom (old flow) also re-signs
+base = mk(); base.sign([Bk]);
+const r7b = B.adoptSigned(base, phantomEdit(base, A), A.publicKey, { resign: [Bk], flexible: true });
+checks.flexible_resigns_presigned = valid(r7b.tx, Bk) && valid(r7b.tx, A);
+// flexible still refuses real tampering and a changed fee payer
+base = mk();
+checks.flexible_refuses_tampering = !!throws(() => B.adoptSigned(base, wallet(base, A, { evil: true }), A.publicKey, { resign: [Bk], flexible: true }));
+// durable-nonce tx: wallet prepends ComputeBudget but keeps the nonce as blockhash -> would never land -> refused
+const nonceAcc = Keypair.generate().publicKey;
+const mkNonce = () => new VersionedTransaction(new TransactionMessage({ payerKey: A.publicKey, recentBlockhash: Keypair.generate().publicKey.toBase58(),
+  instructions: [SystemProgram.nonceAdvance({ noncePubkey: nonceAcc, authorizedPubkey: A.publicKey }), new TransactionInstruction({ programId: MEMO, keys: [{ pubkey: Bk.publicKey, isSigner: true, isWritable: false }], data: Buffer.from('x') })] }).compileToV0Message());
+base = mkNonce();
+const e8 = throws(() => B.adoptSigned(base, phantomEdit(base, A, { bh: false }), A.publicKey, { resign: [Bk], flexible: true }));
+checks.nonce_reorder_refused = !!e8 && /durable-nonce/.test(e8.message);
+base = mkNonce();
+checks.nonce_with_new_blockhash_ok = valid(B.adoptSigned(base, phantomEdit(base, A), A.publicKey, { resign: [Bk], flexible: true }).tx, Bk);
+// debug description
+base = mk();
+checks.describe = B.describeChange(base, wallet(base, A)).same && /\+1 Lighthouse guard/.test(B.describeChange(base, wallet(base, A, { guard: LH })).text);
+// checkSignatures reports missing / invalid
+base = mk(); base.sign([A]); base.signatures[1] = new Uint8Array(64).fill(3);
+checks.checkSignatures = B.checkSignatures(base).map(c => c.state).join() === 'valid,INVALID';
 console.log(checks); const bad = Object.entries(checks).filter(([, v]) => !v).map(([k]) => k);
 console.log(bad.length ? 'FAILED: ' + bad.join(', ') : 'ALL SIGN CHECKS PASSED'); process.exit(bad.length ? 1 : 0);

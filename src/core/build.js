@@ -313,23 +313,53 @@ export function toVtx(x) {
   throw new Error('The wallet returned an unknown answer type: ' + Object.prototype.toString.call(x));
 }
 
+const CB_ID = ComputeBudgetProgram.programId.toBase58();
+const PROGRAM_NAMES = { L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95: 'Lighthouse guard', [CB_ID]: 'ComputeBudget' };
+export const programName = (id) => PROGRAM_NAMES[id] || id.slice(0, 6) + '…';
+const sameIx = (ix, o) => ix.programId.equals(o.programId) && sameBytes(ix.data, o.data) && ix.keys.length === o.keys.length &&
+  ix.keys.every((k, j) => k.pubkey.equals(o.keys[j].pubkey) && k.isSigner === o.keys[j].isSigner && k.isWritable === o.keys[j].isWritable);
+
+/** What a wallet changed: added/removed instructions by program, blockhash, compute budget. For the on-page debug log. */
+export function describeChange(target, returned) {
+  const ret = toVtx(returned);
+  if (sameBytes(target.message.serialize(), ret.message.serialize())) return { same: true, text: 'message unchanged' };
+  const A = TransactionMessage.decompile(target.message, { addressLookupTableAccounts: [] }), R = (() => { try { return TransactionMessage.decompile(ret.message, { addressLookupTableAccounts: [] }); } catch { return null; } })();
+  if (!R) return { same: false, text: 'message changed (uses address lookup tables, cannot compare)' };
+  const count = (l) => l.reduce((m, ix) => { const k = ix.programId.toBase58(); m[k] = (m[k] || 0) + 1; return m; }, {});
+  const a = count(A.instructions), r = count(R.instructions), parts = [];
+  for (const k of new Set([...Object.keys(a), ...Object.keys(r)])) { const d = (r[k] || 0) - (a[k] || 0); if (d) parts.push(`${d > 0 ? '+' : ''}${d} ${programName(k)}`); }
+  const cbA = A.instructions.filter(ix => ix.programId.toBase58() === CB_ID), cbR = R.instructions.filter(ix => ix.programId.toBase58() === CB_ID);
+  const cbChanged = cbA.length !== cbR.length || cbA.some((ix, i) => !sameIx(ix, cbR[i]));
+  if (cbChanged && !parts.some(x => /ComputeBudget/.test(x))) parts.push('ComputeBudget values changed');
+  if (A.recentBlockhash !== R.recentBlockhash) parts.push('blockhash replaced');
+  if (!A.payerKey.equals(R.payerKey)) parts.push('FEE PAYER CHANGED');
+  return { same: false, text: `wallet changed the message: ${parts.join(', ') || 'byte layout only'} (${A.instructions.length}→${R.instructions.length} instructions)` };
+}
+
 /**
  * Take the signature for `pubkey` from the wallet's answer. If the wallet only ADDED guard instructions (Phantom does this to a
- * transaction nobody has signed yet), the returned transaction becomes the new base and `changed` is true: signatures made earlier by
+ * transaction nobody has signed yet), the returned transaction becomes the new base: signatures made earlier by
  * OTHER keys are then invalid. `resign` (local keypairs, memory only) are used to refresh those.
+ * flexible: every other signer can be re-signed locally (pasted compromised key), so we also accept the other edits Phantom
+ * documents (priority fee / compute budget, refreshed blockhash) as long as all of OUR instructions are unchanged and in order,
+ * the fee payer is the same and anything added comes from the Lighthouse guard or ComputeBudget programs.
  * Returns { tx, guarded }. Throws if anything else was changed.
  */
-export function adoptSigned(target, returned, pubkey, { resign = [] } = {}) {
+export function adoptSigned(target, returned, pubkey, { resign = [], flexible = false } = {}) {
   const ret = toVtx(returned);
   const a = target.message.serialize(), b = ret.message.serialize();
   let base = target, guarded = false;
   if (!sameBytes(a, b)) {
-    if (target.message.addressTableLookups?.length || ret.message.addressTableLookups?.length) throw new Error('The wallet modified the transaction while signing. Refusing to continue.');
+    if (target.message.addressTableLookups?.length || ret.message.addressTableLookups?.length) throw new Error('The wallet modified the transaction while signing (it added address lookup tables). Refusing to continue.');
     const A = TransactionMessage.decompile(target.message), R = TransactionMessage.decompile(ret.message);
-    const strip = R.instructions.filter(ix => !GUARD_PROGRAMS.has(ix.programId.toBase58()));
-    const eq = A.payerKey.equals(R.payerKey) && A.recentBlockhash === R.recentBlockhash && strip.length === A.instructions.length &&
-      strip.every((ix, i) => { const o = A.instructions[i]; return ix.programId.equals(o.programId) && sameBytes(ix.data, o.data) && ix.keys.length === o.keys.length && ix.keys.every((k, j) => k.pubkey.equals(o.keys[j].pubkey) && k.isSigner === o.keys[j].isSigner); });
-    if (!eq) throw new Error('The wallet modified the transaction while signing (more than its own safety guard). Refusing to continue: the other signature would become invalid.');
+    const extra = (id) => GUARD_PROGRAMS.has(id) || (flexible && id === CB_ID);
+    const mine = A.instructions.filter(ix => !(flexible && ix.programId.toBase58() === CB_ID));
+    const strip = R.instructions.filter(ix => !extra(ix.programId.toBase58()));
+    const eq = A.payerKey.equals(R.payerKey) && (flexible || A.recentBlockhash === R.recentBlockhash) && strip.length === mine.length && strip.every((ix, i) => sameIx(ix, mine[i]));
+    if (!eq) throw new Error(`The wallet modified the transaction while signing (${describeChange(target, ret).text}). Refusing to continue: the other signature would become invalid.`);
+    // a durable-nonce transaction stays valid only while AdvanceNonce is the first instruction and the blockhash is the nonce
+    const advIsFirst = (m) => m.instructions[0]?.programId.equals(SystemProgram.programId) && m.instructions[0].data.length >= 4 && new DataView(m.instructions[0].data.buffer, m.instructions[0].data.byteOffset).getUint32(0, true) === 4;
+    if (advIsFirst(A) && A.recentBlockhash === R.recentBlockhash && !advIsFirst(R)) throw new Error('The wallet moved the durable-nonce instruction, which makes the transaction invalid. Use the private-key option (it signs with a fresh blockhash instead).');
     guarded = true;
     base = new VersionedTransaction(ret.message);
     // keep signatures that are still valid for the new message (none, unless identical), then re-apply the ones we can recreate
@@ -337,7 +367,7 @@ export function adoptSigned(target, returned, pubkey, { resign = [] } = {}) {
     // an already-collected signature from a key we cannot recreate is now void
     const keys = target.message.staticAccountKeys.slice(0, target.message.header.numRequiredSignatures);
     const voided = keys.filter(k => !k.equals(pk(pubkey)) && hasSigned(target, k) && !resign.some(kp => kp.publicKey.equals(k)));
-    if (voided.length) throw Object.assign(new Error('The wallet added its own safety instructions after another signature was made, which voids that signature. Start the signing again (the compromised key can sign first through the private-key option).'), { voided: voided.map(k => k.toBase58()) });
+    if (voided.length) throw Object.assign(new Error('The wallet added its own safety instructions after another signature was made, which voids that signature. Use the private-key option for the compromised wallet (this page then signs right after Phantom, on exactly what Phantom returned).'), { voided: voided.map(k => k.toBase58()) });
   }
   const i = signerIndex(ret, pubkey);
   if (i < 0) throw new Error('This wallet is not a signer of the transaction');
@@ -346,6 +376,19 @@ export function adoptSigned(target, returned, pubkey, { resign = [] } = {}) {
   base.addSignature(pk(pubkey), sig);
   return { tx: base, guarded };
 }
+
+/** Check every required signature of a transaction: [{ key, state: 'valid'|'missing'|'INVALID' }]. */
+export function checkSignatures(vtx) {
+  const msg = vtx.message.serialize();
+  return requiredSigners(vtx).map((k, i) => {
+    const s = vtx.signatures[i];
+    if (!s || !s.some(x => x)) return { key: k, state: 'missing' };
+    let ok = false; try { ok = ed25519.verify(s, msg, new PublicKey(k).toBytes()); } catch {}
+    return { key: k, state: ok ? 'valid' : 'INVALID' };
+  });
+}
+
+export const recentBlockhashOf = (vtx) => vtx.message.recentBlockhash;
 
 export function signatureOf(vtx) {
   return encodeBase58(vtx.signatures[0]);

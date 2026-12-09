@@ -71,13 +71,46 @@ function loadSession() {
 function resetAll() { sessionStorage.removeItem(SKEY); location.reload(); }
 
 // ---------------------------------------------------------------- helpers
+let RUN = 0;
 async function run(label, fn) {
-  S.busy = label; S.error = ''; render();
-  try { await fn(); } catch (e) { console.error(e); S.error = humanError(e); }
+  const id = ++RUN; S.busy = label; S.busyStart = Date.now(); S.error = ''; render();
+  const alive = () => id === RUN;
+  try { await fn(alive); } catch (e) { console.error(e); if (alive()) { S.error = humanError(e); dlog('ERROR: ' + (e?.message || e), 'err'); } else dlog('a late error came after you stopped waiting (ignored): ' + (e?.message || e), 'err'); }
+  if (!alive()) return;
   S.busy = ''; render();
   if (S.error) setTimeout(() => document.querySelector('.err-inline, .err')?.scrollIntoView({ block: 'center', behavior: 'smooth' }), 50); // never leave a failure off-screen
 }
 const LOCAL = { kp: null }; // compromised key typed in by the user: memory only, never stored or sent anywhere
+// ---- on-page debug log (step by step, survives a reload in this tab; contains no secrets) ----
+const BUILD = typeof __BUILD__ === 'undefined' ? 'dev' : __BUILD__;
+const DBG_KEY = 'rescuesol.debug.v1';
+const DBG = (() => { try { return JSON.parse(sessionStorage.getItem(DBG_KEY) || '[]'); } catch { return []; } })();
+const dbgText = () => DBG.map(x => `${x.t} ${x.l === 'err' ? '✖ ' : x.l === 'ok' ? '✔ ' : '· '}${x.m}`).join('\n');
+function dlog(msg, level = '') {
+  DBG.push({ t: new Date().toTimeString().slice(0, 8), m: String(msg).slice(0, 600), l: level });
+  if (DBG.length > 150) DBG.splice(0, DBG.length - 150);
+  try { sessionStorage.setItem(DBG_KEY, JSON.stringify(DBG)); } catch {}
+  const el = document.getElementById('dbglog'); if (el) { el.textContent = dbgText(); el.scrollTop = el.scrollHeight; }
+}
+window.addEventListener('error', (e) => dlog('page error: ' + (e.message || e.error?.message || 'unknown'), 'err'));
+window.addEventListener('unhandledrejection', (e) => dlog('unhandled promise error: ' + (e.reason?.message || String(e.reason)), 'err'));
+function envLine(id) {
+  const w = W.WALLETS.find(x => x.id === id); let p = null; try { p = w?.get(); } catch {}
+  const ua = navigator.userAgent; const os = /Android/i.test(ua) ? 'Android' : /iPhone|iPad|iPod/i.test(ua) ? 'iOS' : 'desktop';
+  return `env: build ${BUILD}, ${os}${/Phantom/i.test(ua) ? ' Phantom-app' : ''}, wallet ${w?.name || id}: ${p ? `isPhantom=${!!p.isPhantom} signTransaction=${typeof p.signTransaction === 'function'} signAll=${typeof p.signAllTransactions === 'function'} account=${short(W.currentKey(id) || '')}` : 'provider NOT found'}`;
+}
+function sigReport(txs) {
+  return txs.map((tx, i) => `tx ${i + 1}: ` + B.checkSignatures(tx).map(c => `${short(c.key)} ${c.state}`).join(', ')).join(' | ');
+}
+// watchdog: a long wait shows elapsed time and a "Stop waiting" button, so the page never looks frozen
+setInterval(() => {
+  if (!S.busy || !S.busyStart) return;
+  const sec = Math.round((Date.now() - S.busyStart) / 1000); const el = document.querySelector('.busy');
+  if (!el) return;
+  let w = el.querySelector('.wait'); if (sec < 20) return;
+  if (!w) { w = document.createElement('div'); w.className = 'wait small'; el.appendChild(w); }
+  w.innerHTML = `${esc(t('waitLong', { s: sec }))} <button class="btn" data-act="unstick">${esc(t('stopWait'))}</button>`;
+}, 1000);
 const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 function b58decode(str) {
   let n = 0n; for (const ch of str) { const v = B58.indexOf(ch); if (v < 0) throw new Error('bad'); n = n * 58n + BigInt(v); }
@@ -113,9 +146,14 @@ async function checkVersion() {
     if (!v || v === __BUILD__) return;
     const key = 'rescuesol.reloaded.' + v;
     if (!sessionStorage.getItem(key) && !S.session?.txs?.length) { sessionStorage.setItem(key, '1'); saveSession(); location.replace(`${location.pathname}?v=${v}`); await new Promise(() => {}); }
+    if (S.stale !== v) dlog(`newer build ${v} is live (this page is ${__BUILD__})`, 'err');
     S.stale = v;
   } catch {}
 }
+document.addEventListener('visibilitychange', () => {
+  if (S.step === 4 || S.busy) dlog(`page ${document.visibilityState}`);
+  if (document.visibilityState === 'visible') checkVersion().then(() => { if (S.stale && !S.busy) render(); });
+});
 
 // Test hook: on a local validator the .sol parent registry can be replaced (never honoured on real clusters).
 function devSnsParent() {
@@ -180,7 +218,8 @@ async function buildPlan() {
     await refreshFee();
     S.feeEff = B.effectiveFee(S.groups, FEE);
     S.feeAck = false; // the amount may have changed: ask again
-    S.cuPrice = await B.suggestPriorityFee(S.conn, S.groups.map(g => g.item.address));
+    // always set a priority fee ourselves: Phantom adds its own to transactions that have none, which changes the message
+    S.cuPrice = Math.max(1000, await B.suggestPriorityFee(S.conn, S.groups.map(g => g.item.address)) || 0);
     S.plan = await B.planTransactions(S.conn, { groups: S.groups, feePayer: S.feePayer, authority: S.compromised, fee: S.feeEff, useNonce: S.useNonce, cuPrice: S.cuPrice });
     S.nonceRent = S.useNonce ? await B.nonceRent(S.conn) : 0;
     await refreshFeeBalance();
@@ -196,10 +235,12 @@ function txMeta() {
 }
 
 /** Creates the final (unsigned) transactions. In nonce mode the safe wallet first signs+sends the nonce setup tx. */
-async function prepareFinal() {
+async function prepareFinal({ fresh = false } = {}) {
   const feePayer = S.feePayer;
   let nonces = null, blockhash = null, lastValid = null, setupSig = null;
-  if (S.useNonce) {
+  const useNonce = S.useNonce && !fresh; // with a pasted key both signatures happen at once: a fresh blockhash is enough
+  dlog(`building ${S.plan.batches.length} transaction(s) (${useNonce ? 'durable nonce window' : 'recent blockhash'})`);
+  if (useNonce) {
     const id = walletFor(feePayer); if (!id) throw new Error(t('err.needFeeWallet', { pk: short(feePayer) }));
     const rent = await B.nonceRent(S.conn);
     const bh = await S.conn.getLatestBlockhash('confirmed');
@@ -211,10 +252,14 @@ async function prepareFinal() {
       const sim = await B.simulate(S.conn, vtx, { replace: false });
       if (!sim.ok) throw Object.assign(new Error(t('err.simFail') + ' ' + JSON.stringify(sim.err)), { logs: sim.logs });
     }
-    const returned = await W.signAll(id, setups.map(x => x.vtx));
+    dlog(envLine(id));
+    const returned = await W.signAll(id, setups.map(x => x.vtx), dlog);
     for (let k = 0; k < setups.length; k++) {
-      const adopted = B.adoptSigned(setups[k].vtx, returned[k], feePayer, { resign: setups[k].nonceKeypairs });
-      const sg = await B.sendWithRetries(S.conn, adopted.tx, { lastValidBlockHeight: bh.lastValidBlockHeight });
+      dlog(`nonce setup ${k + 1}: ${B.describeChange(setups[k].vtx, returned[k]).text}`);
+      const adopted = B.adoptSigned(setups[k].vtx, returned[k], feePayer, { resign: setups[k].nonceKeypairs, flexible: true });
+      dlog(`nonce setup ${k + 1} signatures: ${sigReport([adopted.tx])}; submitting`);
+      const sg = await B.sendWithRetries(S.conn, adopted.tx, { lastValidBlockHeight: B.recentBlockhashOf(adopted.tx) === bh.blockhash ? bh.lastValidBlockHeight : null });
+      dlog(`nonce setup ${k + 1} confirmed ${sg}`, 'ok');
       if (!setupSig) setupSig = sg;
     }
     for (let k = 0; k < 10; k++) { try { nonces = await B.fetchNonces(S.conn, nonceKeypairs.map(x => x.publicKey)); break; } catch { await new Promise(r => setTimeout(r, 1000)); } }
@@ -223,6 +268,7 @@ async function prepareFinal() {
     const bh = await S.conn.getLatestBlockhash('confirmed'); blockhash = bh.blockhash; lastValid = bh.lastValidBlockHeight;
   }
   const txs = S.plan.batches.map((batch, i) => B.finalTx({ batch, groups: S.groups, feePayer, fee: S.feeEff, nonce: nonces?.[i] || null, blockhash, cuPrice: S.cuPrice }));
+  dlog(`built: ${txs.map(tx => B.txSize(tx) + ' bytes').join(', ')}; simulating`);
   const sims = [];
   for (const tx of txs) {
     const size = B.txSize(tx); if (size > B.MAX_TX_HARD) throw new Error(`Internal: a transaction came out ${size} bytes (limit ${B.MAX_TX_HARD}). Please report this.`);
@@ -230,45 +276,76 @@ async function prepareFinal() {
     sims.push({ ok: r.ok, units: r.units, err: r.err });
     if (!r.ok) throw Object.assign(new Error(t('err.simFail') + ' ' + JSON.stringify(r.err)), { logs: r.logs });
   }
-  S.session = { txs: txs.map(B.serializeTx), meta: txMeta(), fee: S.feeEff, sims, nonces, useNonce: S.useNonce, lastValid, setupSig, results: [], createdAt: Date.now(), feePayer, authority: S.compromised, receiver: S.receiver };
+  dlog('simulation ok: ' + sims.map(x => (x.units || 0) + ' CU').join(', '), 'ok');
+  S.session = { txs: txs.map(B.serializeTx), meta: txMeta(), fee: S.feeEff, sims, nonces, useNonce, lastValid, setupSig, results: [], createdAt: Date.now(), feePayer, authority: S.compromised, receiver: S.receiver };
   saveSession();
 }
 
 async function signAs(role) {
-  await run(t('busy.sign'), async () => {
-    S.signInfo = '';
-    if (!S.session) await prepareFinal();
+  await run(t('busy.sign'), async (alive) => {
+    const flexible = role === 'fee' && !!LOCAL.kp;
+    S.signInfo = flexible ? t('lk.ready') : ''; // the pasted key re-signs whatever the wallet returns
+    dlog(`— Sign tapped: ${role === 'fee' ? 'safe wallet' : 'compromised wallet'}${flexible ? ' (+ pasted compromised key)' : ''}`);
+    await checkVersion();
+    if (S.stale) dlog(t('staleSign', { old: BUILD, new: S.stale }), 'err');
+    if (!S.session) await prepareFinal({ fresh: flexible });
+    else if (flexible && S.session.useNonce && S.plan && !S.session.results.length && !S.session.txs.map(B.deserializeTx).some(tx => B.requiredSigners(tx).some(k => B.hasSigned(tx, k)))) {
+      // nothing signed yet: rebuild with a fresh blockhash (wallets may re-order durable-nonce transactions); the nonce deposits are refunded afterwards
+      const old = S.session; await prepareFinal({ fresh: true }); Object.assign(S.session, { nonces: old.nonces, setupSig: old.setupSig });
+    }
     const pk = role === 'fee' ? S.session.feePayer : S.session.authority;
     const id = walletFor(pk);
     if (!id) throw new Error(role === 'fee' ? t('err.needFeeWallet', { pk: short(pk) }) : t('err.needAuthWallet', { pk: short(pk) }));
     const txs = S.session.txs.map(B.deserializeTx);
     const todo = txs.map((_, i) => i).filter(i => !B.hasSigned(txs[i], pk));
     if (todo.length) {
-      const returned = await W.signAll(id, todo.map(i => txs[i]));
+      dlog(envLine(id));
+      const t0 = Date.now();
+      const returned = await W.signAll(id, todo.map(i => txs[i]), dlog);
+      if (!alive()) { dlog('wallet answered after you stopped waiting (ignored, nothing sent)', 'err'); return; }
+      dlog(`wallet returned after ${((Date.now() - t0) / 1000).toFixed(1)}s`, 'ok');
       let guarded = false;
-      todo.forEach((i, k) => { const r = B.adoptSigned(txs[i], returned[k], pk, { resign: LOCAL.kp ? [LOCAL.kp] : [] }); txs[i] = r.tx; guarded = guarded || r.guarded; });
+      todo.forEach((i, k) => {
+        dlog(`tx ${i + 1}: ${B.describeChange(txs[i], returned[k]).text}`);
+        // flexible: accept Phantom's documented edits (guards, priority fee, new blockhash); adoptSigned still refuses anything that would void another signature
+        const r = B.adoptSigned(txs[i], returned[k], pk, { resign: LOCAL.kp ? [LOCAL.kp] : [], flexible: true });
+        if (B.recentBlockhashOf(r.tx) !== B.recentBlockhashOf(txs[i])) { S.session.lastValid = null; dlog(`tx ${i + 1}: wallet set a new blockhash`); }
+        txs[i] = r.tx; guarded = guarded || r.guarded;
+      });
       if (guarded) S.signInfo = t('sig.guarded');
     }
+    if (LOCAL.kp) txs.forEach(tx => { if (!B.hasSigned(tx, S.session.authority)) tx.sign([LOCAL.kp]); });
+    dlog('signatures: ' + sigReport(txs));
     S.session.txs = txs.map(B.serializeTx); saveSession();
     if (txs.every(tx => B.missingSigners(tx).length === 0)) await sendAll();
+    else {
+      dlog(`waiting for the other signature (${role === 'fee' ? 'compromised wallet' : 'safe wallet'})`);
+      if (S.session.useNonce && txs.some(tx => !S.session.nonces?.some(n => n.value === B.recentBlockhashOf(tx)))) { S.signInfo = t('sig.shortWindow'); dlog('the wallet replaced the long signing window with a ~1 minute blockhash', 'err'); }
+    }
   });
 }
 
 /** The compromised key pasted by the user signs locally in this page (nothing is sent anywhere). */
 async function signLocal() {
   const raw = document.querySelector('#localKey')?.value || ''; S.lkOpen = true;
-  await run(t('busy.sign'), async () => {
-    const kp = parseSecret(raw);
-    if (!S.session) await prepareFinal();
-    if (kp.publicKey.toBase58() !== S.session.authority) throw new Error(t('err.keyMismatch', { got: short(kp.publicKey.toBase58()), want: short(S.session.authority) }));
-    LOCAL.kp = kp;
-    const txs = S.session.txs.map(B.deserializeTx);
-    txs.forEach(tx => { if (!B.hasSigned(tx, S.session.authority)) tx.sign([kp]); });
-    S.session.txs = txs.map(B.serializeTx); saveSession();
-    const el = document.querySelector('#localKey'); if (el) el.value = ''; dropLocalKey = true;
-    S.signInfo = t('sig.localDone');
-    if (txs.every(tx => B.missingSigners(tx).length === 0)) await sendAll();
-  });
+  let kp;
+  try { kp = parseSecret(raw); } catch (e) { S.error = humanError(e); dlog('pasted key: ' + S.error, 'err'); return render(); }
+  const want = S.session?.authority || S.compromised;
+  if (kp.publicKey.toBase58() !== want) { S.error = t('err.keyMismatch', { got: short(kp.publicKey.toBase58()), want: short(want) }); dlog(S.error, 'err'); return render(); }
+  LOCAL.kp = kp; dropLocalKey = true; S.signInfo = t('lk.ready');
+  dlog(`compromised key loaded in memory (${short(want)}); the safe wallet signs first, then this page signs locally`, 'ok');
+  const txs = S.session?.txs?.map(B.deserializeTx);
+  if (txs && txs.every(tx => B.hasSigned(tx, S.session.feePayer))) {
+    // the safe wallet already signed: add our signature to exactly that message and send
+    await run(t('busy.sign'), async () => {
+      txs.forEach(tx => { if (!B.hasSigned(tx, S.session.authority)) tx.sign([kp]); });
+      dlog('signatures: ' + sigReport(txs));
+      S.session.txs = txs.map(B.serializeTx); saveSession();
+      await sendAll();
+    });
+    return;
+  }
+  return signAs('fee');
 }
 
 async function sendAll() {
@@ -276,9 +353,14 @@ async function sendAll() {
   for (let i = S.session.results.length; i < txs.length; i++) {
     S.busy = t('busy.send', { n: i + 1, total: txs.length }); render();
     try {
+      const bad = B.checkSignatures(txs[i]).filter(c => c.state !== 'valid');
+      if (bad.length) throw new Error(`Transaction ${i + 1} is not fully signed (${bad.map(c => `${short(c.key)} ${c.state}`).join(', ')}). Nothing was sent.`);
+      dlog(`submitting tx ${i + 1}/${txs.length} (${B.signatureOf(txs[i])})`);
       const sig = await B.sendWithRetries(S.conn, txs[i], { lastValidBlockHeight: S.session.useNonce ? null : S.session.lastValid, timeoutMs: 120_000 });
       S.session.results.push({ ok: true, sig });
+      dlog(`tx ${i + 1} confirmed ${sig}`, 'ok');
     } catch (e) {
+      dlog(`tx ${i + 1} failed: ${e?.message || e}${e?.logs ? ' | ' + e.logs.slice(-3).join(' | ') : ''}`, 'err');
       if (e.expired) { S.session = null; saveSession(); throw new Error(t('err.expired')); }
       S.session.results.push({ ok: false, sig: e.signature || null, err: humanError(e) });
     }
@@ -295,10 +377,13 @@ async function cleanupNonces() {
     const bh = await S.conn.getLatestBlockhash('confirmed');
     const chunks = []; for (let i = 0; i < fresh.length; i += 8) chunks.push(fresh.slice(i, i + 8));
     const txs = chunks.map(c => B.buildNonceCleanupTx({ feePayer: S.session.feePayer, nonces: c, blockhash: bh.blockhash }));
-    const returned = await W.signAll(id, txs);
+    dlog('— refund of the signing-window deposit'); dlog(envLine(id));
+    const returned = await W.signAll(id, txs, dlog);
     for (let k = 0; k < txs.length; k++) {
-      const adopted = B.adoptSigned(txs[k], returned[k], S.session.feePayer);
-      const sg = await B.sendWithRetries(S.conn, adopted.tx, { lastValidBlockHeight: bh.lastValidBlockHeight });
+      dlog(`refund ${k + 1}: ${B.describeChange(txs[k], returned[k]).text}`);
+      const adopted = B.adoptSigned(txs[k], returned[k], S.session.feePayer, { flexible: true });
+      const sg = await B.sendWithRetries(S.conn, adopted.tx, { lastValidBlockHeight: B.recentBlockhashOf(adopted.tx) === bh.blockhash ? bh.lastValidBlockHeight : null });
+      dlog(`refund ${k + 1} confirmed ${sg}`, 'ok');
       S.session.cleanupSig ||= sg;
     }
     saveSession();
@@ -589,7 +674,7 @@ function signerRow(role, pk, signed) {
    ${signed ? '' : `<button class="btn ${id ? 'primary' : ''}" data-act="sign" data-role="${role}" ${id && !blocked ? '' : 'disabled'}>${t('sig.btn')}</button>`}</div>
    ${blocked && !signed ? `<div class="note small">${t('sig.feeFirst')}</div>` : ''}
    ${signed || id || blocked ? '' : walletButtons(role === 'fee' ? 'fee' : 'auth')}
-   ${role === 'auth' && !signed && !(S.useNonce && !S.session) ? `<details class="localkey" ${S.lkOpen ? 'open' : ''}><summary>${t('lk.title')}</summary><p class="small muted">${t('lk.body')}</p>
+   ${role === 'auth' && !signed ? `<details class="localkey" ${S.lkOpen ? 'open' : ''}><summary>${t('lk.title')}</summary><p class="small muted">${t('lk.body')}</p>
      <input id="localKey" type="password" placeholder="${t('lk.ph')}" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off">
      <button class="btn" data-act="signLocal">${t('lk.btn')}</button></details>` : ''}`;
 }
@@ -629,12 +714,18 @@ function step5() {
   ${sess.results.map((r, i) => `<div class="tx"><b>${t('tx')} ${i + 1}</b> <span class="tag ${r.ok ? 'ok' : 'bad'}">${r.ok ? t('confirmed') : t('failed')}</span>
    ${r.sig ? `<div><a class="mono small" href="${txLink(r.sig)}" target="_blank" rel="noopener">${short(r.sig)} · Solscan ↗</a></div>` : ''}${r.err ? `<pre>${esc(r.err)}</pre>` : ''}</div>`).join('')}
   <p><a href="${accLink(sess.receiver)}" target="_blank" rel="noopener">${t('viewReceiver')} ↗</a></p>
-  ${sess.useNonce && sess.nonces?.length ? (sess.cleanupSig ? `<div class="note ok">${t('refunded')} <a href="${txLink(sess.cleanupSig)}" target="_blank" rel="noopener">Solscan ↗</a></div>`
+  ${sess.nonces?.length ? (sess.cleanupSig ? `<div class="note ok">${t('refunded')} <a href="${txLink(sess.cleanupSig)}" target="_blank" rel="noopener">Solscan ↗</a></div>`
      : `<div class="note">${t('refundHint')}</div>${walletFor(sess.feePayer) ? `<button class="btn" data-act="refund">${t('refundBtn')}</button>` : `<p class="small muted">${t('sig.switch', { pk: short(sess.feePayer) })}</p>${walletButtons('fee')}`}`) : ''}
   ${sess.meta?.some(m => m.items.some(it => it.stake === 'deactivate')) ? `<div class="note">${t('afterDeactivate')}</div>` : ''}
   ${sess.meta?.some(m => m.items.some(it => it.stake === 'authorize')) ? `<div class="note">${t('afterAuthorize')}</div>` : ''}
   <div class="note">${t('after')}</div>
   <button class="btn ghost" data-act="reset">${t('newRecovery')}</button></section>`;
+}
+
+function debugPanel() {
+  if (S.step < 4 && !DBG.length) return '';
+  return `<details class="dbg" ${S.step >= 4 ? 'open' : ''}><summary>${t('dbg.title')} · build ${esc(BUILD)}</summary><pre id="dbglog">${esc(dbgText())}</pre>
+   <div class="row"><button class="btn ghost" data-act="copyDbg">${t('dbg.copy')}</button><button class="btn ghost" data-act="clearDbg">${t('dbg.clear')}</button></div></details>`;
 }
 
 function howItWorks() {
@@ -653,15 +744,20 @@ function render() {
    ${S.notice ? `<div class="note">${esc(S.notice)}</div>` : ''}
    ${S.error && S.step !== 4 ? `<div class="note bad err"><pre>${esc(S.error)}</pre></div>` : ''}
    ${S.busy && S.step !== 4 ? `<div class="busy"><span class="spin"></span>${esc(S.busy)}</div>` : ''}
-   ${steps[S.step]()}${howItWorks()}</main>
+   ${steps[S.step]()}${S.step >= 4 ? debugPanel() : ''}${howItWorks()}</main>
    <footer><p>${t('footer.safe')}</p><p><a href="${REPO_URL}" target="_blank" rel="noopener">${t('footer.src')}</a> · ${t('footer.notrack')} · RPC: <span class="mono">${esc(new URL(S.rpc).host)}</span> · build <span class="mono">${typeof __BUILD__ === 'undefined' ? 'dev' : __BUILD__}</span></p><p class="by">by Sazid</p></footer>`;
   for (const [id, v] of Object.entries(typed)) { const el = document.getElementById(id); if (el && !el.value) el.value = v; }
+  const dl = document.getElementById('dbglog'); if (dl) dl.scrollTop = dl.scrollHeight;
 }
 
 // ---------------------------------------------------------------- events
 document.addEventListener('click', (e) => {
-  const el = e.target.closest('[data-act]'); if (!el || S.busy) return;
+  const el = e.target.closest('[data-act]'); if (!el) return;
   const a = el.dataset.act;
+  if (a === 'unstick') { RUN++; S.busy = ''; S.error = t('err.stopped'); dlog('you tapped Stop waiting', 'err'); render(); return; }
+  if (a === 'copyDbg') { const txt = `RescueSOL build ${BUILD}\n${dbgText()}`; (navigator.clipboard?.writeText(txt) || Promise.reject()).then(() => { el.textContent = '✓'; }, () => { const r = document.createRange(); r.selectNodeContents(document.getElementById('dbglog')); getSelection().removeAllRanges(); getSelection().addRange(r); }); return; }
+  if (a === 'clearDbg') { DBG.length = 0; try { sessionStorage.removeItem(DBG_KEY); } catch {} render(); return; }
+  if (S.busy) return;
   if (el.tagName === 'INPUT') return; // handled by change
   if (a === 'lang') { setLang(getLang() === 'en' ? 'bn' : 'en'); render(); }
   if (a === 'settings') { S.showSettings = !S.showSettings; render(); }
@@ -739,6 +835,7 @@ render();
 let watching = false;
 function startWatch() {
   if (watching) return; watching = true;
+  try { if (W.isMobile() && W.WALLETS[0].get() && !sessionStorage.getItem(SKEY)) S.useNonce = false; } catch {}
   W.eagerConnect().catch(() => {});
   W.watch((id, pk) => { S.keys[id] = pk; if (!S.busy) render(); });
 }

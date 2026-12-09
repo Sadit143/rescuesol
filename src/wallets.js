@@ -42,20 +42,25 @@ const withTimeout = (promise, ms, msg) => new Promise((res, rej) => { const t = 
 
 /** Ask the wallet to sign; returns wallet-returned VersionedTransactions (the caller adopts/merges the signatures).
  *  Never silent: a wallet that never answers, answers with nothing or throws produces a readable error. */
-export async function signAll(id, txs) {
+export async function signAll(id, txs, log = () => {}) {
   const w = WALLETS.find(x => x.id === id); const p = w?.get();
   if (!p) throw new Error('Wallet not available');
   const waitMsg = `${w.name} did not answer the signature request within 3 minutes. Close the wallet sheet, reopen this page from the wallet's browser and try again.`;
   let out;
+  const method = txs.length > 1 && p.signAllTransactions ? 'signAllTransactions' : typeof p.signTransaction === 'function' ? 'signTransaction' : p.signAllTransactions ? 'signAllTransactions' : 'none';
+  log(`asking ${w.name} to sign ${txs.length} tx via ${method}${txs.length > 1 && method === 'signTransaction' ? ' (one by one)' : ''}`);
   try {
     if (txs.length > 1 && p.signAllTransactions) out = await withTimeout(p.signAllTransactions(txs.map(copy)), SIGN_TIMEOUT_MS, waitMsg);
     else if (typeof p.signTransaction === 'function') { out = []; for (const t of txs) out.push(await withTimeout(p.signTransaction(copy(t)), SIGN_TIMEOUT_MS, waitMsg)); }
     else if (p.signAllTransactions) out = await withTimeout(p.signAllTransactions(txs.map(copy)), SIGN_TIMEOUT_MS, waitMsg);
     else throw new Error(`${w.name} cannot sign transactions in this browser.`);
   } catch (e) {
+    log(`${w.name} threw: ${e?.code != null ? `[code ${e.code}] ` : ''}${e?.message || (typeof e === 'string' ? e : JSON.stringify(e))}`, 'err');
     if (e instanceof Error && e.message) throw e;
     throw new Error(`${w.name} refused or failed to sign: ${typeof e === 'string' ? e : JSON.stringify(e)}`);
   }
+  const shape = (x) => x == null ? String(x) : x.constructor?.name || typeof x;
+  log(`${w.name} answered: ${Array.isArray(out) ? `array[${out.length}] of ${shape(out[0])}` : shape(out)}`, 'ok');
   if (out == null) throw new Error(`${w.name} returned nothing for the signature request. Please try again; if it keeps happening use the private-key option below.`);
   if (!Array.isArray(out)) out = out && out.length !== undefined && typeof out !== 'string' ? Array.from(out) : [out];
   if (out.length !== txs.length) throw new Error(`${w.name} returned ${out.length} signed transaction(s) instead of ${txs.length}.`);
